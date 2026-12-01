@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#070b16">
+  <title>SKYPIXEL — Drone Light Show Creator</title>
+  <link rel="stylesheet" href="style.css?v=2">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="SKYPIXEL home">
+        <span class="brand-mark">S</span>
+        <span><strong>SKYPIXEL</strong><small>Imagine It. Draw It. Fly It.</small></span>
+      </a>
+    </header>
+
+    <aside class="creation-tools" aria-label="Creation tools">
+      <h1>Creation tools</h1>
+
+      <section class="tool-section">
+        <h2>Text generator</h2>
+        <label class="sr-only" for="textInput">Text for drone formation</label>
+        <input id="textInput" type="text" maxlength="80" value="SKYPIXEL" placeholder="Type your text">
+        <div class="inline-controls">
+          <label class="color-control" title="Text formation color">
+            <span>Color</span><input id="textColor" type="color" value="#20e7ff" aria-label="Text formation color">
+          </label>
+          <button class="action-button" id="generateText">Generate</button>
+        </div>
+      </section>
+
+      <section class="tool-section">
+        <h2>Image upload</h2>
+        <label class="upload-control" for="imageFile">
+          <span class="upload-icon">↑</span><span id="uploadLabel">Choose PNG, JPG or WEBP</span>
+        </label>
+        <input id="imageFile" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp">
+        <img id="imagePreview" class="image-preview" alt="Selected image preview" hidden>
+        <div class="inline-controls image-options">
+          <label class="sr-only" for="imageMode">Image color mode</label>
+          <select id="imageMode" aria-label="Image color mode">
+            <option value="color">Color</option>
+            <option value="bw">Black &amp; white</option>
+            <option value="gradient">Gradient</option>
+            <option value="neon">Neon</option>
+          </select>
+          <button class="action-button" id="generateImage" disabled>Generate</button>
+        </div>
+      </section>
+
+      <section class="tool-section launch-section">
+        <h2>Launch</h2>
+        <div class="launch-buttons">
+          <button class="secondary-button" id="landingButton">Landing</button>
+          <button class="action-button" id="takeoffButton">Take off</button>
+        </div>
+      </section>
+    </aside>
+
+    <main class="viewport" id="viewport" aria-label="3D drone show viewport">
+      <div id="threeHost"></div>
+      <div class="viewport-status"><span class="status-light"></span><span id="statusText">Ready to create</span></div>
+      <div class="camera-hint">Drag to orbit <span>·</span> Scroll to zoom</div>
+      <button class="fullscreen-button" id="fullscreenButton" type="button" aria-label="Enter fullscreen">⛶ Fullscreen</button>
+      <button class="fullscreen-exit" id="fullscreenExitButton" type="button" aria-label="Exit fullscreen">Exit fullscreen</button>
+      <div class="cinematic-controls" id="cinematicControls" aria-label="Cinematic show controls">
+        <button class="secondary-button" id="resumeShowButton" type="button">Show / Resume</button>
+        <button class="secondary-button" id="pauseShowButton" type="button">Pause</button>
+        <button class="secondary-button" id="exitShowButton" type="button">Exit fullscreen</button>
+      </div>
+      <div id="errorMessage" class="error-message" role="alert" hidden></div>
+    </main>
+
+    <section class="show-controls" aria-label="Show controls">
+      <div class="show-copy"><span class="eyebrow">Show controls</span><span class="show-help">Prepare a pose, preview it, then fly.</span></div>
+      <div class="show-buttons">
+        <button class="secondary-button" id="poseButton">Pose</button>
+        <button class="secondary-button" id="showPoseButton">Show pose</button>
+        <button class="action-button start-button" id="startShowButton">Start show</button>
+      </div>
+      <div class="music-controls" aria-label="Optional show music">
+        <label class="music-upload secondary-button" for="musicFile">Add music</label>
+        <input id="musicFile" class="sr-only" type="file" accept="audio/mpeg,audio/wav,audio/ogg,.mp3,.wav,.ogg">
+        <span class="music-name" id="musicName">No music</span>
+        <label class="volume-control" for="musicVolume">
+          <span>Vol</span><input id="musicVolume" type="range" min="0" max="1" step="0.01" value="0.55">
+        </label>
+      </div>
+    </section>
+  </div>
+
+  <script type="importmap">
+    {"imports":{
+      "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }}
+  </script>
+  <script type="module" src="main.js"></script>
+</body>
+</html>
