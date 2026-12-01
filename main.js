@@ -4,9 +4,20 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 const $ = (selector) => document.querySelector(selector);
 const host = $("#threeHost");
 const statusText = $("#statusText");
-const MAX_DRONES = 6000;
+const MAX_DRONES = 30000;
 const AIRSPACE = { y: 260, z: -100 };
+function getDeviceDroneCapacity() {
+  const cores = navigator.hardwareConcurrency || 4;
+  const memory = navigator.deviceMemory || 4;
+  if (window.matchMedia("(max-width: 760px)").matches || cores <= 4) return 5000;
+  if (cores >= 16 && memory >= 8) return 30000;
+  if (cores >= 12 && memory >= 8) return 20000;
+  if (cores >= 8 && memory >= 4) return 15000;
+  if (cores >= 6 && memory >= 4) return 10000;
+  return 5000;
+}
 const ui = {
+  app: $("#app"),
   text: $("#textInput"),
   textColor: $("#textColor"),
   generateText: $("#generateText"),
@@ -29,11 +40,12 @@ const ui = {
   musicFile: $("#musicFile"),
   musicName: $("#musicName"),
   musicVolume: $("#musicVolume"),
-  viewport: $("#viewport")
+  viewport: $("#viewport"),
+  introSkip: $("#introSkipButton")
 };
 
 const state = {
-  count: MAX_DRONES,
+  count: getDeviceDroneCapacity(),
   activeCount: 0,
   draft: null,
   selected: null,
@@ -44,6 +56,7 @@ const state = {
   pausedAt: null,
   pausedDuration: 0,
   cameraTransition: null,
+  cameraReturn: null,
   cameraShotIndex: -1,
   nextCameraShotAt: 0,
   audioLevel: 0,
@@ -55,6 +68,8 @@ const state = {
   selectedName: "SKYPIXEL",
   imageObjectUrl: null,
   musicObjectUrl: null,
+  intro: null,
+  introCameraReturn: null,
   fps: 0
 };
 
@@ -113,6 +128,7 @@ scene.add(moonLight);
 
 const city = new THREE.Group();
 scene.add(city);
+const cityBuildingBounds = [];
 let beaconGeometry;
 const animatedBeaconColor = new THREE.Color();
 let lastBeaconUpdate = 0;
@@ -206,6 +222,13 @@ function createCity() {
     if (Math.abs(x) < 112 && z < 70) continue;
 
     const centerY = -62 + height / 2;
+    cityBuildingBounds.push({
+      minX: x - width / 2,
+      maxX: x + width / 2,
+      minZ: z - depth / 2,
+      maxZ: z + depth / 2,
+      roof: centerY + height / 2
+    });
     const materialIndex = i % buildingInstances.length;
     const instanceIndex = buildingInstanceCounts[materialIndex]++;
     dummy.position.set(x, centerY, z);
@@ -353,15 +376,19 @@ function createDroneField(count) {
   const phases = new Float32Array(count);
   const hoverOffset = new Float32Array(count * 3);
   const hoverVelocity = new Float32Array(count * 3);
+  const hoverFrequency = new Float32Array(count);
+  const hoverStabilization = new Float32Array(count);
   const lightIntensity = new Float32Array(count);
   for (let i = 0; i < count; i++) {
     phases[i] = Math.random() * Math.PI * 2;
-    hoverOffset[i * 3] = 0.06 + Math.random() * 0.12;
-    hoverOffset[i * 3 + 1] = 0.12 + Math.random() * 0.32;
-    hoverOffset[i * 3 + 2] = 0.06 + Math.random() * 0.12;
-    hoverVelocity[i * 3] = 0.025 + Math.random() * 0.05;
-    hoverVelocity[i * 3 + 1] = 0.035 + Math.random() * 0.07;
-    hoverVelocity[i * 3 + 2] = 0.025 + Math.random() * 0.05;
+    hoverFrequency[i] = 0.72 + Math.random() * 0.56;
+    hoverStabilization[i] = 0.72 + Math.random() * 0.26;
+    hoverOffset[i * 3] = 0.05 + Math.random() * 0.08;
+    hoverOffset[i * 3 + 1] = 0.24 + Math.random() * 0.42;
+    hoverOffset[i * 3 + 2] = 0.05 + Math.random() * 0.08;
+    hoverVelocity[i * 3] = 0.72 + Math.random() * 0.25;
+    hoverVelocity[i * 3 + 1] = 0.9 + Math.random() * 0.3;
+    hoverVelocity[i * 3 + 2] = 0.58 + Math.random() * 0.24;
     lightIntensity[i] = 0.7 + Math.random() * 0.3;
   }
   droneGeometry = new THREE.BufferGeometry();
@@ -370,6 +397,8 @@ function createDroneField(count) {
   droneGeometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
   droneGeometry.setAttribute("aHoverOffset", new THREE.BufferAttribute(hoverOffset, 3));
   droneGeometry.setAttribute("aHoverVelocity", new THREE.BufferAttribute(hoverVelocity, 3));
+  droneGeometry.setAttribute("aHoverFrequency", new THREE.BufferAttribute(hoverFrequency, 1));
+  droneGeometry.setAttribute("aHoverStabilization", new THREE.BufferAttribute(hoverStabilization, 1));
   droneGeometry.setAttribute("aLightIntensity", new THREE.BufferAttribute(lightIntensity, 1));
   droneMaterial = new THREE.ShaderMaterial({
     uniforms: {
@@ -382,15 +411,21 @@ function createDroneField(count) {
       attribute float aPhase;
       attribute vec3 aHoverOffset;
       attribute vec3 aHoverVelocity;
+      attribute float aHoverFrequency;
+      attribute float aHoverStabilization;
       attribute float aLightIntensity;
       uniform float uTime;
       uniform float uPixelRatio;
       varying vec3 vColor;
       varying float vLight;
       void main() {
-        float time = uTime + aPhase;
-        vec3 hover = aHoverOffset * sin(time * 1.05);
-        hover += aHoverVelocity * cos(time * 0.63 + aPhase * 0.37);
+        float time = uTime * aHoverFrequency;
+        float phase = aPhase;
+        float stabilization = aHoverStabilization;
+        vec3 hover;
+        hover.x = sin(time * aHoverVelocity.x + phase * 0.81) * aHoverOffset.x * stabilization;
+        hover.y = sin(time * aHoverVelocity.y + phase) * aHoverOffset.y * stabilization;
+        hover.z = cos(time * aHoverVelocity.z + phase * 1.19) * aHoverOffset.z * stabilization;
         vec3 movedPosition = position + hover;
         vec4 mvPosition = modelViewMatrix * vec4(movedPosition, 1.0);
         gl_Position = projectionMatrix * mvPosition;
@@ -556,7 +591,8 @@ function easeInOut(t) {
 
 function transitionDelays(positions, activeCount, style) {
   const delays = new Float32Array(state.count);
-  if (!["bottom-up", "wave", "spiral", "explosion", "center-out"].includes(style)) return delays;
+  const delayedStyles = ["bottom-up", "top-down", "left-right", "right-left", "wave", "spiral", "explosion", "center-out"];
+  if (!delayedStyles.includes(style)) return delays;
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (let i = 0; i < activeCount; i++) {
     const offset = i * 3;
@@ -574,6 +610,12 @@ function transitionDelays(positions, activeCount, style) {
     const y = positions[offset + 1];
     if (style === "bottom-up") {
       delays[i] = ((y - minY) / Math.max(1, maxY - minY)) * 0.3;
+    } else if (style === "top-down") {
+      delays[i] = ((maxY - y) / Math.max(1, maxY - minY)) * 0.3;
+    } else if (style === "left-right") {
+      delays[i] = ((x - minX) / Math.max(1, maxX - minX)) * 0.3;
+    } else if (style === "right-left") {
+      delays[i] = ((maxX - x) / Math.max(1, maxX - minX)) * 0.3;
     } else if (style === "wave") {
       delays[i] = (((x - minX) / Math.max(1, maxX - minX)) * 0.7 +
         ((y - minY) / Math.max(1, maxY - minY)) * 0.3) * 0.24;
@@ -709,40 +751,300 @@ function createScatterPositions(formation, kind = "scatter") {
   return positions;
 }
 
-function createCinematicSequence(type) {
-  if (type === "image") {
-    return [
-      { action: "color", label: "Full color", mode: "color", duration: 2500, hold: 1000 },
-      { action: "color", label: "Gradient color", mode: "gradient", duration: 2800, hold: 1000 },
-      { action: "color", label: "Neon color", mode: "neon", duration: 2700, hold: 1000 },
-      { action: "move", label: "Image dispersal", mode: "scatter", duration: 3000, hold: 900 },
-      { action: "assemble", label: "Center expansion", mode: "color", style: "center-out", duration: 3200, hold: 700 },
-      { action: "color", label: "Black & white", mode: "bw", duration: 2600, hold: 1200 }
-    ];
+function createChoreographyPositions(formation, mode) {
+  const positions = new Float32Array(formation.positions);
+  const center = getFormationCenter(formation);
+  const radius = Math.max(70, Math.min(230, getFormationWidthLimit() * 0.58));
+  const count = formation.activeCount;
+  for (let i = 0; i < count; i++) {
+    const offset = i * 3;
+    const x = formation.positions[offset];
+    const y = formation.positions[offset + 1];
+    const z = formation.positions[offset + 2];
+    const progress = i / Math.max(1, count - 1);
+    const angle = progress * Math.PI * 2;
+    const goldenAngle = i * 2.399963229728653;
+    const distance = radius * (0.32 + (i % 97) / 97 * 0.68);
+
+    if (mode === "center-expansion") {
+      positions[offset] = center.x + (x - center.x) * 1.65;
+      positions[offset + 1] = center.y + (y - center.y) * 1.65;
+      positions[offset + 2] = z + Math.sin(goldenAngle) * 24;
+    } else if (mode === "circle" || mode === "orbit") {
+      positions[offset] = center.x + Math.cos(angle) * radius;
+      positions[offset + 1] = center.y + Math.sin(angle * 2) * radius * 0.22;
+      positions[offset + 2] = center.z + Math.sin(angle) * radius * (mode === "orbit" ? 0.5 : 0.72);
+    } else if (mode === "helix" || mode === "double-spiral") {
+      const strand = mode === "double-spiral" && i % 2 ? Math.PI : 0;
+      const spiralAngle = progress * Math.PI * 14 + strand;
+      positions[offset] = center.x + Math.cos(spiralAngle) * radius * 0.55;
+      positions[offset + 1] = center.y + (progress - 0.5) * radius * 1.05;
+      positions[offset + 2] = center.z + Math.sin(spiralAngle) * radius * 0.38;
+    } else if (mode === "sphere") {
+      const sphereY = 1 - 2 * progress;
+      const sphereRadius = Math.sqrt(Math.max(0, 1 - sphereY * sphereY));
+      positions[offset] = center.x + Math.cos(goldenAngle) * sphereRadius * radius * 0.68;
+      positions[offset + 1] = center.y + sphereY * radius * 0.68;
+      positions[offset + 2] = center.z + Math.sin(goldenAngle) * sphereRadius * radius * 0.45;
+    } else if (mode === "rain" || mode === "fall") {
+      positions[offset] = x;
+      positions[offset + 1] = center.y + radius * (0.48 + (i % 23) / 23 * 0.42);
+      positions[offset + 2] = z + Math.sin(goldenAngle) * 12;
+    } else if (mode === "horizontal-wave" || mode === "ripple") {
+      const wave = Math.sin(x * 0.045 + progress * Math.PI * 8) * (mode === "ripple" ? 26 : 20);
+      positions[offset + 1] = y + wave;
+      positions[offset + 2] = z + Math.cos(x * 0.035 + progress * Math.PI * 4) * 13;
+    } else if (mode === "infinity") {
+      positions[offset] = center.x + Math.sin(angle) * radius * 0.82;
+      positions[offset + 1] = center.y + Math.sin(angle * 2) * radius * 0.35;
+      positions[offset + 2] = center.z + Math.cos(angle) * radius * 0.35;
+    } else if (mode === "diamond") {
+      const diagonal = Math.abs(Math.cos(angle)) + Math.abs(Math.sin(angle));
+      positions[offset] = center.x + Math.cos(angle) * radius / Math.max(1, diagonal) * 1.7;
+      positions[offset + 1] = center.y + Math.sin(angle) * radius / Math.max(1, diagonal) * 1.15;
+      positions[offset + 2] = z + Math.sin(goldenAngle) * 14;
+    } else if (mode === "starburst" || mode === "explosion" || mode === "reverse-explosion") {
+      const direction = mode === "reverse-explosion" ? -1 : 1;
+      const burstRadius = mode === "explosion" ? distance : radius * (0.45 + (i % 7) * 0.12);
+      positions[offset] = x + Math.cos(goldenAngle) * burstRadius * direction;
+      positions[offset + 1] = y + Math.sin(goldenAngle * 1.7) * burstRadius * 0.52 * direction;
+      positions[offset + 2] = z + Math.sin(goldenAngle) * burstRadius * 0.62 * direction;
+    } else if (mode === "curtain") {
+      const columns = Math.max(1, Math.ceil(Math.sqrt(count * 1.65)));
+      const column = i % columns;
+      const row = Math.floor(i / columns);
+      positions[offset] = center.x + (column / Math.max(1, columns - 1) - 0.5) * radius * 1.7;
+      positions[offset + 1] = center.y + (0.5 - row / Math.max(1, Math.ceil(count / columns))) * radius * 0.9;
+      positions[offset + 2] = center.z + Math.sin(column * 0.12) * 8;
+    } else if (mode === "rotating") {
+      const rotation = Math.PI * 0.7;
+      const dx = x - center.x;
+      const dy = y - center.y;
+      positions[offset] = center.x + dx * Math.cos(rotation) - dy * Math.sin(rotation);
+      positions[offset + 1] = center.y + dx * Math.sin(rotation) + dy * Math.cos(rotation);
+      positions[offset + 2] = z + Math.sin(goldenAngle) * 16;
+    } else if (mode === "floating") {
+      positions[offset + 1] = y + 34 + Math.sin(goldenAngle) * 20;
+      positions[offset + 2] = z + Math.cos(goldenAngle) * 15;
+    } else {
+      positions[offset] = x + Math.cos(goldenAngle) * distance;
+      positions[offset + 1] = y + 16 + Math.sin(goldenAngle * 1.7) * distance * 0.5;
+      positions[offset + 2] = z + Math.sin(goldenAngle) * distance * 0.7;
+    }
   }
-  return [
-    { action: "color", label: "Cyan to purple", mode: "cyan-purple", duration: 2300, hold: 850 },
-    { action: "color", label: "Blue to pink", mode: "blue-pink", duration: 2300, hold: 850 },
-    { action: "color", label: "Gold", mode: "gold", duration: 2200, hold: 850 },
-    { action: "color", label: "Rainbow", mode: "rainbow", duration: 2800, hold: 900 },
-    { action: "move", label: "Vertical descent", mode: "descent", duration: 2600, hold: 650 },
-    { action: "move", label: "Drone dispersal", mode: "scatter", duration: 3000, hold: 850 },
-    { action: "assemble", label: "Wave reassembly", mode: "rainbow", style: "wave", duration: 3300, hold: 700 },
-    { action: "color", label: "Bright white", mode: "white", duration: 2000, hold: 1000 },
-    { action: "color", label: "Gradient color", mode: "gradient", duration: 2500, hold: 850 }
+  return positions;
+}
+
+function createCinematicSequence(type) {
+  const colorScenes = type === "image"
+    ? [
+      { action: "color", label: "Full color", mode: "color", duration: 2400, hold: 700 },
+      { action: "color", label: "Gradient color", mode: "gradient", duration: 2400, hold: 700 },
+      { action: "color", label: "Neon color", mode: "neon", duration: 2400, hold: 700 },
+      { action: "color", label: "Black & white", mode: "bw", duration: 2400, hold: 700 }
+    ]
+    : [
+      { action: "color", label: "Cyan to purple", mode: "cyan-purple", duration: 2200, hold: 650 },
+      { action: "color", label: "Blue to pink", mode: "blue-pink", duration: 2200, hold: 650 },
+      { action: "color", label: "Gold", mode: "gold", duration: 2200, hold: 650 },
+      { action: "color", label: "Rainbow", mode: "rainbow", duration: 2500, hold: 700 },
+      { action: "color", label: "Bright white", mode: "white", duration: 2000, hold: 650 }
+    ];
+  const animations = [
+    { label: "Bottom-to-top assembly", mode: "scatter", style: "bottom-up" },
+    { label: "Top-to-bottom assembly", mode: "scatter", style: "top-down" },
+    { label: "Center expansion", mode: "center-expansion", style: "center-out" },
+    { label: "Spiral assembly", mode: "scatter", style: "spiral" },
+    { label: "Wave assembly", mode: "horizontal-wave", style: "wave" },
+    { label: "Explosive formation", mode: "explosion", style: "explosion" },
+    { label: "Particle scattering", mode: "scatter", style: "explosion" },
+    { label: "Reverse explosion", mode: "reverse-explosion", style: "center-out" },
+    { label: "Circular assembly", mode: "circle", style: "spiral" },
+    { label: "Helix formation", mode: "helix", style: "wave" },
+    { label: "Double spiral", mode: "double-spiral", style: "spiral" },
+    { label: "Vertical rain formation", mode: "rain", style: "top-down" },
+    { label: "Horizontal wave", mode: "horizontal-wave", style: "left-right" },
+    { label: "Sequential letter formation", mode: "scatter", style: "left-right" },
+    { label: "Sequential image formation", mode: "scatter", style: "top-down" },
+    { label: "Ripple formation", mode: "ripple", style: "center-out" },
+    { label: "Orbit formation", mode: "orbit", style: "spiral" },
+    { label: "3D sphere formation", mode: "sphere", style: "center-out" },
+    { label: "Falling particle formation", mode: "fall", style: "top-down" },
+    { label: "Floating reassembly", mode: "floating", style: "wave" },
+    { label: "Diamond formation", mode: "diamond", style: "center-out" },
+    { label: "Infinity formation", mode: "infinity", style: "wave" },
+    { label: "Starburst formation", mode: "starburst", style: "explosion" },
+    { label: "Curtain reveal", mode: "curtain", style: "top-down" },
+    { label: "Rotating formation", mode: "rotating", style: "spiral" }
   ];
+  const sequence = [...colorScenes];
+  for (const animation of animations) {
+    sequence.push(
+      { action: "move", label: animation.label, mode: animation.mode, style: animation.style, duration: 1900, hold: 500 },
+      {
+        action: "assemble",
+        label: `${animation.label} · reassembly`,
+        mode: type === "image" ? "color" : "rainbow",
+        style: animation.style,
+        duration: 2400,
+        hold: 650
+      }
+    );
+  }
+  return sequence;
 }
 
 const cameraShots = [
-  { offset: [0, 76, 470], duration: 6200, hold: 1800 },
-  { offset: [-180, 90, 445], duration: 6500, hold: 1700 },
-  { offset: [180, 82, 450], duration: 6500, hold: 1700 },
-  { offset: [0, 24, 490], duration: 6200, hold: 1800 },
-  { offset: [0, 225, 490], duration: 6500, hold: 1700 },
-  { offset: [0, 185, 760], duration: 7000, hold: 1800 },
-  { offset: [0, 62, 300], duration: 6000, hold: 1800 },
-  { offset: [0, 82, 470], orbit: true, duration: 10500, hold: 1000 }
+  { offset: [0, 76, 470], duration: 5400, hold: 1500 },
+  { offset: [0, 32, 270], duration: 5200, hold: 1400 },
+  { offset: [0, -82, 420], duration: 5400, hold: 1400 },
+  { offset: [0, 220, 470], duration: 5600, hold: 1400 },
+  { offset: [0, 470, 32], duration: 6000, hold: 1300 },
+  { offset: [0, -125, 250], duration: 5600, hold: 1300 },
+  { offset: [-430, 50, 80], duration: 5600, hold: 1400 },
+  { offset: [430, 50, 80], duration: 5600, hold: 1400 },
+  { offset: [-300, 115, 340], duration: 5400, hold: 1400 },
+  { offset: [0, 190, 760], duration: 6200, hold: 1300 },
+  { offset: [0, 82, 470], orbit: 0.000055, duration: 6900, hold: 1200 },
+  { offset: [0, 92, 470], orbit: 0.00012, duration: 6600, hold: 1200 },
+  { offset: [340, 175, 350], duration: 5500, hold: 1300 },
+  { offset: [-80, 320, 365], duration: 5700, hold: 1300 },
+  { offset: [0, 40, 315], duration: 5200, hold: 1400 },
+  { offset: [0, 110, 650], duration: 5600, hold: 1400 },
+  { offset: [150, 25, 190], duration: 5500, hold: 1300 },
+  { offset: [230, -20, 155], duration: 5500, hold: 1300 },
+  { offset: [0, 100, 550], duration: 5500, hold: 1400 },
+  { offset: [180, 360, 330], duration: 5900, hold: 1300 },
+  { offset: [-95, 4, 250], duration: 5200, hold: 1400 },
+  { offset: [0, -40, 560], duration: 5700, hold: 1300 }
 ];
+
+const introKeyframes = [
+  { time: 0, position: [0, 450, 700], target: [0, 35, -20] },
+  { time: 1.5, position: [0, 235, 600], target: [0, 35, -25] },
+  { time: 3.5, position: [-70, 145, 210], target: [0, 100, -90] },
+  { time: 5, position: [150, 320, 320], target: [0, AIRSPACE.y, AIRSPACE.z] },
+  { time: 6, position: [60, 315, 360], target: [0, AIRSPACE.y, AIRSPACE.z] },
+  { time: 7, position: [0, 360, 430], target: [0, AIRSPACE.y, AIRSPACE.z] },
+  { time: 8, position: [0, 360, 430], target: [0, AIRSPACE.y, AIRSPACE.z] }
+];
+
+function getIntroPose(seconds) {
+  let segment = 0;
+  while (segment < introKeyframes.length - 2 && seconds > introKeyframes[segment + 1].time) segment++;
+  const from = introKeyframes[segment];
+  const to = introKeyframes[segment + 1];
+  const progress = THREE.MathUtils.clamp((seconds - from.time) / (to.time - from.time), 0, 1);
+  const eased = easeInOut(progress);
+  return {
+    position: new THREE.Vector3(...from.position).lerp(new THREE.Vector3(...to.position), eased),
+    target: new THREE.Vector3(...from.target).lerp(new THREE.Vector3(...to.target), eased)
+  };
+}
+
+function keepIntroCameraAboveBuildings(position) {
+  const safe = position.clone();
+  for (const building of cityBuildingBounds) {
+    if (safe.x >= building.minX - 7 && safe.x <= building.maxX + 7 &&
+        safe.z >= building.minZ - 7 && safe.z <= building.maxZ + 7) {
+      safe.y = Math.max(safe.y, building.roof + 10);
+    }
+  }
+  return safe;
+}
+
+function beginIntroFormation() {
+  if (!state.intro || state.intro.revealed || !state.draft) return;
+  state.intro.revealed = true;
+  transitionTo(
+    state.draft.positions,
+    state.draft.colors,
+    "assembly",
+    1500,
+    state.draft.activeCount,
+    () => setStatus(`Pose preview · ${state.draft.name}`)
+  );
+}
+
+function completeIntro(skipped = false) {
+  if (!state.intro) return;
+  if (!state.intro.revealed) {
+    beginIntroFormation();
+    if (skipped) state.transition.duration = Math.min(state.transition.duration, 900);
+  }
+  if (skipped) {
+    state.introCameraReturn = {
+      fromPosition: camera.position.clone(),
+      fromTarget: controls.target.clone(),
+      startedAt: performance.now(),
+      duration: 1000
+    };
+  } else {
+    camera.position.set(0, 360, 430);
+    controls.target.set(0, AIRSPACE.y, AIRSPACE.z);
+    camera.lookAt(controls.target);
+  }
+  state.intro = null;
+  ui.app.classList.remove("intro-active", "intro-brand-visible", "intro-tools-visible");
+  ui.introSkip.hidden = true;
+  document.body.classList.remove("intro-pending");
+  controls.enabled = !skipped;
+  setStatus("Ready to create");
+  try {
+    sessionStorage.setItem("skypixelIntroSeen", "1");
+  } catch {
+    setStatus("Ready to create");
+  }
+}
+
+function updateIntro(now) {
+  if (state.intro) {
+    const seconds = (now - state.intro.startedAt) / 1000;
+    const pose = getIntroPose(seconds);
+    camera.position.copy(keepIntroCameraAboveBuildings(pose.position));
+    controls.target.copy(pose.target);
+    camera.lookAt(controls.target);
+
+    if (seconds >= 3.5) beginIntroFormation();
+    if (seconds >= 6) ui.app.classList.add("intro-brand-visible");
+    if (seconds >= 7) ui.app.classList.add("intro-tools-visible");
+    if (seconds >= 8) completeIntro();
+    return;
+  }
+  const transition = state.introCameraReturn;
+  if (!transition) return;
+  const progress = Math.min(1, (now - transition.startedAt) / transition.duration);
+  const eased = easeInOut(progress);
+  camera.position.lerpVectors(transition.fromPosition, new THREE.Vector3(0, 360, 430), eased);
+  controls.target.lerpVectors(transition.fromTarget, new THREE.Vector3(0, AIRSPACE.y, AIRSPACE.z), eased);
+  camera.lookAt(controls.target);
+  if (progress === 1) {
+    state.introCameraReturn = null;
+    controls.enabled = !state.cinematic;
+  }
+}
+
+function startIntroIfNeeded() {
+  let alreadySeen = false;
+  try {
+    alreadySeen = sessionStorage.getItem("skypixelIntroSeen") === "1";
+  } catch {
+    alreadySeen = false;
+  }
+  if (alreadySeen) {
+    document.body.classList.remove("intro-pending");
+    ui.introSkip.hidden = true;
+    return;
+  }
+  state.intro = { startedAt: performance.now(), revealed: false };
+  ui.app.classList.add("intro-active");
+  ui.introSkip.hidden = false;
+  controls.enabled = false;
+  const pose = getIntroPose(0);
+  camera.position.copy(pose.position);
+  controls.target.copy(pose.target);
+  camera.lookAt(controls.target);
+}
 
 function getFormationCenter(formation) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -788,7 +1090,7 @@ function updateCinematicCamera(time) {
     const shot = cameraShots[state.cameraShotIndex];
     if (shot?.orbit) {
       const center = getFormationCenter(state.cinematic.formation);
-      const angle = (time - state.orbitStartAt) * 0.000075;
+      const angle = (time - state.orbitStartAt) * shot.orbit;
       camera.position.set(
         center.x + Math.sin(angle) * 470,
         center.y + 82 + Math.sin(angle * 0.5) * 18,
@@ -799,6 +1101,20 @@ function updateCinematicCamera(time) {
     }
   }
   if (time >= state.nextCameraShotAt) setCameraShot(state.cameraShotIndex + 1, time);
+}
+
+function updateCameraReturn(now) {
+  const transition = state.cameraReturn;
+  if (!transition) return;
+  const progress = Math.min(1, (now - transition.startedAt) / transition.duration);
+  const eased = easeInOut(progress);
+  camera.position.lerpVectors(transition.fromPosition, transition.toPosition, eased);
+  controls.target.lerpVectors(transition.fromTarget, transition.toTarget, eased);
+  camera.lookAt(controls.target);
+  if (progress === 1) {
+    state.cameraReturn = null;
+    controls.enabled = true;
+  }
 }
 
 function finishCinematicScene(scene) {
@@ -841,15 +1157,17 @@ function playCinematicScene(time) {
     );
     return;
   }
-  const targets = createScatterPositions(formation, scene.mode);
+  const targets = scene.mode === "scatter"
+    ? createScatterPositions(formation)
+    : createChoreographyPositions(formation, scene.mode);
   transitionTo(
     targets,
     new Float32Array(droneGeometry.attributes.color.array),
-    scene.mode === "descent" ? "descent" : "scatter",
+    "choreography",
     scene.duration,
     formation.activeCount,
     onComplete,
-    scene.mode === "descent" ? "wave" : "explosion"
+    scene.style
   );
 }
 
@@ -932,13 +1250,17 @@ async function startCinematicShow() {
   const initialMode = formation.type === "image" ? "bw" : "white";
   const initialColors = makeFormationColors(formation, initialMode);
   const time = getShowTime();
+  state.cameraReturn = null;
+  state.introCameraReturn = null;
   state.pausedAt = null;
   state.pausedDuration = 0;
   state.cinematic = {
     formation,
     sequence: createCinematicSequence(formation.type),
     sceneIndex: -1,
-    holdUntil: Infinity
+    holdUntil: Infinity,
+    editorCameraPosition: camera.position.clone(),
+    editorCameraTarget: controls.target.clone()
   };
   state.showRunning = true;
   state.landed = false;
@@ -996,7 +1318,8 @@ function resumeCinematicShow() {
 
 function stopCinematicShow() {
   if (!state.cinematic) return;
-  const formation = state.cinematic.formation;
+  const show = state.cinematic;
+  const formation = show.formation;
   state.cinematic = null;
   state.transition = null;
   state.showRunning = false;
@@ -1007,7 +1330,15 @@ function stopCinematicShow() {
   state.audioLevel = 0;
   state.audioRequestId++;
   state.musicStartPending = false;
-  controls.enabled = true;
+  state.cameraReturn = {
+    fromPosition: camera.position.clone(),
+    toPosition: show.editorCameraPosition,
+    fromTarget: controls.target.clone(),
+    toTarget: show.editorCameraTarget,
+    startedAt: performance.now(),
+    duration: 1100
+  };
+  controls.enabled = false;
   ui.viewport.classList.remove("cinematic-show-active");
   ui.resumeShow.textContent = "Show / Resume";
   audio.pause();
@@ -1096,7 +1427,23 @@ function textFormation(text, color) {
   return packFormation(samples, activeCount, value, "text");
 }
 
-function imageFormation(image, mode) {
+async function detectFaceRegions(image) {
+  if (typeof window.FaceDetector !== "function") return [];
+  try {
+    const detector = new window.FaceDetector({ fastMode: false, maxDetectedFaces: 8 });
+    const detections = await detector.detect(image);
+    return detections.map(({ boundingBox }) => ({
+      left: Math.max(0, boundingBox.x / image.naturalWidth),
+      top: Math.max(0, boundingBox.y / image.naturalHeight),
+      right: Math.min(1, (boundingBox.x + boundingBox.width) / image.naturalWidth),
+      bottom: Math.min(1, (boundingBox.y + boundingBox.height) / image.naturalHeight)
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function imageFormation(image, mode, faceRegions = []) {
   const maxWidth = 720;
   const maxHeight = 440;
   const scale = Math.min(maxWidth / image.naturalWidth, maxHeight / image.naturalHeight);
@@ -1134,7 +1481,9 @@ function imageFormation(image, mode) {
   const candidates = [];
   let edgeCount = 0;
   const luminanceAt = (x, y) => {
-    const offset = (Math.min(height - 1, y) * width + Math.min(width - 1, x)) * 4;
+    const sampleX = Math.max(0, Math.min(width - 1, x));
+    const sampleY = Math.max(0, Math.min(height - 1, y));
+    const offset = (sampleY * width + sampleX) * 4;
     return (pixels[offset] * 0.2126 + pixels[offset + 1] * 0.7152 + pixels[offset + 2] * 0.0722) / 255;
   };
   const colorDifferenceAt = (x, y, nextX, nextY) => {
@@ -1146,6 +1495,17 @@ function imageFormation(image, mode) {
       Math.abs(pixels[first + 2] - pixels[second + 2])
     ) / 765;
   };
+  const sobelMagnitudeAt = (x, y) => {
+    const left = x - step;
+    const right = x + step;
+    const top = y - step;
+    const bottom = y + step;
+    const gx = -luminanceAt(left, top) - 2 * luminanceAt(left, y) - luminanceAt(left, bottom) +
+      luminanceAt(right, top) + 2 * luminanceAt(right, y) + luminanceAt(right, bottom);
+    const gy = -luminanceAt(left, top) - 2 * luminanceAt(x, top) - luminanceAt(right, top) +
+      luminanceAt(left, bottom) + 2 * luminanceAt(x, bottom) + luminanceAt(right, bottom);
+    return Math.min(1, Math.hypot(gx, gy) * 0.22);
+  };
   for (let y = 0; y < height; y += step) {
     for (let x = 0; x < width; x += step) {
       const offset = (y * width + x) * 4;
@@ -1155,16 +1515,20 @@ function imageFormation(image, mode) {
       const green = pixels[offset + 1];
       const blue = pixels[offset + 2];
       const luminance = luminanceAt(x, y);
-      const luminanceEdge = Math.abs(luminance - luminanceAt(x + step, y)) +
-        Math.abs(luminance - luminanceAt(x, y + step));
+      const luminanceEdge = sobelMagnitudeAt(x, y);
       const colorEdge = colorDifferenceAt(x, y, x + step, y) +
         colorDifferenceAt(x, y, x, y + step);
-      const edge = Math.max(luminanceEdge, colorEdge);
+      const edge = Math.min(1, Math.max(luminanceEdge, colorEdge * 0.55));
       if (background) {
         const distance = Math.abs(red - background[0]) + Math.abs(green - background[1]) + Math.abs(blue - background[2]);
         if (distance < 45 && edge < 0.045) continue;
       }
-      candidates.push({ x, y, edge, red, green, blue, luminance, index: candidates.length });
+      const nx = x / width;
+      const ny = y / height;
+      const facePriority = faceRegions.some(face =>
+        nx >= face.left && nx <= face.right && ny >= face.top && ny <= face.bottom
+      ) ? 1 : 0;
+      candidates.push({ x, y, edge, facePriority, red, green, blue, luminance, index: candidates.length });
       if (edge > 0.12) edgeCount++;
     }
   }
@@ -1176,15 +1540,15 @@ function imageFormation(image, mode) {
         const red = pixels[offset];
         const green = pixels[offset + 1];
         const blue = pixels[offset + 2];
-        candidates.push({ x, y, edge: 0, red, green, blue, luminance: luminanceAt(x, y), index: candidates.length });
+        candidates.push({ x, y, edge: 0, facePriority: 0, red, green, blue, luminance: luminanceAt(x, y), index: candidates.length });
       }
     }
   }
   if (!candidates.length) throw new Error("No visible pixels found in that image");
 
-  const desired = Math.round(candidates.length * 0.1 + edgeCount * 0.14);
-  const activeCount = Math.min(state.count, candidates.length, Math.max(300, desired));
-  const uniformCount = Math.max(1, Math.floor(activeCount * 0.7));
+  const desired = Math.round(candidates.length * 0.18 + edgeCount * 0.35);
+  const activeCount = Math.min(state.count, candidates.length, Math.max(Math.min(state.count, 5000), desired));
+  const uniformCount = Math.max(1, Math.floor(activeCount * 0.65));
   const selected = [];
   const selectedIds = new Set();
   const columns = Math.max(1, Math.ceil(Math.sqrt(uniformCount * width / height)));
@@ -1207,7 +1571,7 @@ function imageFormation(image, mode) {
     const targetY = (row + 0.5 + jitterY) * cellHeight;
     const dx = (candidate.x - targetX) / cellWidth;
     const dy = (candidate.y - targetY) / cellHeight;
-    const score = dx * dx + dy * dy - Math.min(candidate.edge, 0.5) * 0.2;
+    const score = dx * dx + dy * dy - Math.min(candidate.edge, 0.5) * 0.25 - candidate.facePriority * 0.5;
     const previous = spatialBins.get(bin);
     if (!previous || score < previous.score) spatialBins.set(bin, { candidate, score });
   }
@@ -1216,9 +1580,19 @@ function imageFormation(image, mode) {
     selected.push(entry.candidate);
     selectedIds.add(entry.candidate.index);
   }
+  const faceCandidates = candidates
+    .filter(candidate => candidate.facePriority && !selectedIds.has(candidate.index))
+    .sort((a, b) => b.edge - a.edge);
+  const faceTarget = Math.min(Math.floor(activeCount * 0.35), faceCandidates.length);
+  for (let i = 0; i < faceTarget && selected.length < activeCount; i++) {
+    selected.push(faceCandidates[i]);
+    selectedIds.add(faceCandidates[i].index);
+  }
   if (selected.length < activeCount) {
     const edgeCandidates = candidates.filter(candidate => candidate.edge > 0.04);
-    edgeCandidates.sort((a, b) => b.edge - a.edge);
+    edgeCandidates.sort((a, b) =>
+      (b.edge + b.facePriority * 0.25) - (a.edge + a.facePriority * 0.25)
+    );
     for (const candidate of edgeCandidates) {
       if (selectedIds.has(candidate.index)) continue;
       selected.push(candidate);
@@ -1295,9 +1669,10 @@ ui.generateImage.addEventListener("click", () => {
     return;
   }
   const image = new Image();
-  image.onload = () => {
+  image.onload = async () => {
     try {
-      const formation = imageFormation(image, ui.imageMode.value);
+      const faceRegions = await detectFaceRegions(image);
+      const formation = imageFormation(image, ui.imageMode.value, faceRegions);
       const modes = { color: "Color", bw: "Black & white", gradient: "Gradient", neon: "Neon" };
       setFormationAsDraft(formation, `Image generated · ${modes[ui.imageMode.value]}`);
     } catch (error) {
@@ -1319,6 +1694,7 @@ ui.exitShow.addEventListener("click", () => {
   stopCinematicShow();
   void exitFullscreen();
 });
+ui.introSkip.addEventListener("click", () => completeIntro(true));
 ui.musicVolume.addEventListener("input", () => {
   audio.volume = Number(ui.musicVolume.value);
 });
@@ -1350,7 +1726,9 @@ function updateTransition(now) {
   const colors = droneGeometry.attributes.color.array;
   let arcAmount = transition.kind === "takeoff" ? 36 : transition.kind === "landing" ? 13 : 0;
   if (transition.style === "spiral") arcAmount = 20;
-  else if (transition.style === "wave" || transition.style === "bottom-up") arcAmount = Math.max(arcAmount, 12);
+  else if (["wave", "bottom-up", "top-down", "left-right", "right-left"].includes(transition.style)) {
+    arcAmount = Math.max(arcAmount, 12);
+  }
 
   for (let i = 0; i < state.count; i++) {
     const offset = i * 3;
@@ -1419,13 +1797,15 @@ function animate(now) {
   measureFrameRate(now);
   const showTime = getShowTime(now);
   if (state.pausedAt === null) {
-    if (!state.cinematic) controls.update();
+    updateIntro(now);
+    if (!state.cinematic && !state.intro && !state.introCameraReturn && !state.cameraReturn) controls.update();
     updateTransition(showTime);
     updateCinematicCamera(showTime);
+    updateCameraReturn(now);
     updateCinematicShow(showTime);
     updateMusicLevel(now);
   }
-  droneMaterial.uniforms.uTime.value = showTime * 0.001;
+  droneMaterial.uniforms.uTime.value = now * 0.001;
   droneMaterial.uniforms.uAudioLevel.value = state.audioLevel;
 
   if (beaconGeometry && now - lastBeaconUpdate > 150) {
@@ -1528,12 +1908,14 @@ state.selected = {
   type: state.draft.type
 };
 state.selectedName = state.selected.name;
+startIntroIfNeeded();
 
 window.skypixelStats = () => ({
   fps: state.fps,
   activeDrones: state.activeCount,
   capacity: state.count,
   pixelRatio: renderer.getPixelRatio(),
+  hoverTime: Number((performance.now() / 1000).toFixed(2)),
   transition: state.transition?.kind ?? null,
   showRunning: Boolean(state.cinematic),
   showPaused: state.pausedAt !== null,
@@ -1543,6 +1925,7 @@ window.skypixelStats = () => ({
   musicTime: audio.currentTime,
   audioLevel: Number(state.audioLevel.toFixed(3)),
   fullscreen: document.fullscreenElement === ui.viewport,
+  intro: state.intro ? Number(((performance.now() - state.intro.startedAt) / 1000).toFixed(2)) : null,
   cameraPosition: camera.position.toArray(),
   cameraTarget: controls.target.toArray(),
   airspace: { ...AIRSPACE }
