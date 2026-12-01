@@ -70,6 +70,7 @@ const state = {
   musicObjectUrl: null,
   intro: null,
   introCameraReturn: null,
+  hoverScale: 1,
   fps: 0
 };
 
@@ -341,6 +342,13 @@ let droneGeometry;
 let drones;
 let droneColors;
 let droneMaterial;
+let droneBasePositions;
+let dronePositionAttribute;
+let droneHoverPhase;
+let droneHoverFrequency;
+let droneHoverAmplitude;
+let droneHoverHorizontalAmplitude;
+let droneHoverStabilization;
 
 function createHomePositions(count) {
   const positions = new Float32Array(count * 3);
@@ -370,64 +378,57 @@ function getFormationWidthLimit() {
   return Math.max(110, Math.min(290, viewHeight * camera.aspect * 0.72));
 }
 
+function getFormationHoverScale(positions, activeCount) {
+  if (!activeCount) return state.hoverScale;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < activeCount; i++) {
+    const offset = i * 3;
+    minX = Math.min(minX, positions[offset]);
+    maxX = Math.max(maxX, positions[offset]);
+    minY = Math.min(minY, positions[offset + 1]);
+    maxY = Math.max(maxY, positions[offset + 1]);
+  }
+  const span = Math.max(maxX - minX, maxY - minY);
+  return THREE.MathUtils.clamp(0.95 + span / 900, 0.95, 1.35);
+}
+
 function createDroneField(count) {
-  const positions = createHomePositions(count);
+  droneBasePositions = createHomePositions(count);
+  const renderedPositions = new Float32Array(droneBasePositions);
   droneColors = new Float32Array(count * 3);
-  const phases = new Float32Array(count);
-  const hoverOffset = new Float32Array(count * 3);
-  const hoverVelocity = new Float32Array(count * 3);
-  const hoverFrequency = new Float32Array(count);
-  const hoverStabilization = new Float32Array(count);
+  droneHoverPhase = new Float32Array(count);
+  droneHoverFrequency = new Float32Array(count);
+  droneHoverAmplitude = new Float32Array(count);
+  droneHoverHorizontalAmplitude = new Float32Array(count);
+  droneHoverStabilization = new Float32Array(count);
   const lightIntensity = new Float32Array(count);
   for (let i = 0; i < count; i++) {
-    phases[i] = Math.random() * Math.PI * 2;
-    hoverFrequency[i] = 0.72 + Math.random() * 0.56;
-    hoverStabilization[i] = 0.72 + Math.random() * 0.26;
-    hoverOffset[i * 3] = 0.05 + Math.random() * 0.08;
-    hoverOffset[i * 3 + 1] = 0.24 + Math.random() * 0.42;
-    hoverOffset[i * 3 + 2] = 0.05 + Math.random() * 0.08;
-    hoverVelocity[i * 3] = 0.72 + Math.random() * 0.25;
-    hoverVelocity[i * 3 + 1] = 0.9 + Math.random() * 0.3;
-    hoverVelocity[i * 3 + 2] = 0.58 + Math.random() * 0.24;
+    droneHoverPhase[i] = Math.random() * Math.PI * 2;
+    droneHoverFrequency[i] = 0.85 + Math.random() * 0.55;
+    droneHoverAmplitude[i] = 0.42 + Math.random() * 0.38;
+    droneHoverHorizontalAmplitude[i] = 0.08 + Math.random() * 0.1;
+    droneHoverStabilization[i] = 0.82 + Math.random() * 0.18;
     lightIntensity[i] = 0.7 + Math.random() * 0.3;
   }
   droneGeometry = new THREE.BufferGeometry();
-  droneGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  dronePositionAttribute = new THREE.BufferAttribute(renderedPositions, 3);
+  dronePositionAttribute.setUsage(THREE.DynamicDrawUsage);
+  droneGeometry.setAttribute("position", dronePositionAttribute);
   droneGeometry.setAttribute("color", new THREE.BufferAttribute(droneColors, 3));
-  droneGeometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
-  droneGeometry.setAttribute("aHoverOffset", new THREE.BufferAttribute(hoverOffset, 3));
-  droneGeometry.setAttribute("aHoverVelocity", new THREE.BufferAttribute(hoverVelocity, 3));
-  droneGeometry.setAttribute("aHoverFrequency", new THREE.BufferAttribute(hoverFrequency, 1));
-  droneGeometry.setAttribute("aHoverStabilization", new THREE.BufferAttribute(hoverStabilization, 1));
   droneGeometry.setAttribute("aLightIntensity", new THREE.BufferAttribute(lightIntensity, 1));
   droneMaterial = new THREE.ShaderMaterial({
     uniforms: {
-      uTime: { value: 0 },
       uPixelRatio: { value: renderer.getPixelRatio() },
       uAudioLevel: { value: 0 }
     },
     vertexShader: `
       attribute vec3 color;
-      attribute float aPhase;
-      attribute vec3 aHoverOffset;
-      attribute vec3 aHoverVelocity;
-      attribute float aHoverFrequency;
-      attribute float aHoverStabilization;
       attribute float aLightIntensity;
-      uniform float uTime;
       uniform float uPixelRatio;
       varying vec3 vColor;
       varying float vLight;
       void main() {
-        float time = uTime * aHoverFrequency;
-        float phase = aPhase;
-        float stabilization = aHoverStabilization;
-        vec3 hover;
-        hover.x = sin(time * aHoverVelocity.x + phase * 0.81) * aHoverOffset.x * stabilization;
-        hover.y = sin(time * aHoverVelocity.y + phase) * aHoverOffset.y * stabilization;
-        hover.z = cos(time * aHoverVelocity.z + phase * 1.19) * aHoverOffset.z * stabilization;
-        vec3 movedPosition = position + hover;
-        vec4 mvPosition = modelViewMatrix * vec4(movedPosition, 1.0);
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mvPosition;
         gl_PointSize = clamp((2.8 + aLightIntensity * 0.55) * (400.0 / max(1.0, -mvPosition.z)) * uPixelRatio, 1.8 * uPixelRatio, 8.5 * uPixelRatio);
         vColor = color;
@@ -631,10 +632,10 @@ function transitionDelays(positions, activeCount, style) {
 }
 
 function transitionTo(positions, colors, kind, duration, activeCount, onComplete, style = "smooth") {
-  const currentPositions = droneGeometry.attributes.position.array;
   const currentColors = droneGeometry.attributes.color.array;
+  if (activeCount) state.hoverScale = getFormationHoverScale(positions, activeCount);
   state.transition = {
-    fromPositions: new Float32Array(currentPositions),
+    fromPositions: new Float32Array(droneBasePositions),
     toPositions: new Float32Array(positions),
     fromColors: new Float32Array(currentColors),
     toColors: new Float32Array(colors || currentColors),
@@ -1722,7 +1723,7 @@ function updateTransition(now) {
   const transition = state.transition;
   if (!transition) return;
   const progress = Math.min(1, (now - transition.startedAt) / transition.duration);
-  const positions = droneGeometry.attributes.position.array;
+  const positions = droneBasePositions;
   const colors = droneGeometry.attributes.color.array;
   let arcAmount = transition.kind === "takeoff" ? 36 : transition.kind === "landing" ? 13 : 0;
   if (transition.style === "spiral") arcAmount = 20;
@@ -1743,7 +1744,6 @@ function updateTransition(now) {
     colors[offset + 1] = transition.fromColors[offset + 1] + (transition.toColors[offset + 1] - transition.fromColors[offset + 1]) * eased;
     colors[offset + 2] = transition.fromColors[offset + 2] + (transition.toColors[offset + 2] - transition.fromColors[offset + 2]) * eased;
   }
-  droneGeometry.attributes.position.needsUpdate = true;
   droneGeometry.attributes.color.needsUpdate = true;
 
   if (progress === 1) {
@@ -1752,6 +1752,34 @@ function updateTransition(now) {
     state.activeCount = transition.activeCount;
     complete?.();
   }
+}
+
+function updateDroneRenderPositions(elapsedMilliseconds) {
+  const time = elapsedMilliseconds * 0.001;
+  const scale = state.hoverScale;
+  const groupBob = Math.sin(time * 0.92) * 0.46 * scale;
+  const groupDriftX = Math.sin(time * 0.58) * 0.12 * scale;
+  const groupDriftZ = Math.cos(time * 0.51) * 0.1 * scale;
+  const positions = dronePositionAttribute.array;
+  const activeCount = Math.max(state.activeCount, state.transition?.activeCount || 0);
+  if (!activeCount) return;
+
+  for (let i = 0; i < activeCount; i++) {
+    const offset = i * 3;
+    const phase = droneHoverPhase[i];
+    const frequency = droneHoverFrequency[i];
+    const stability = droneHoverStabilization[i];
+    const amplitude = droneHoverAmplitude[i] * scale * stability;
+    const horizontalAmplitude = droneHoverHorizontalAmplitude[i] * scale * stability;
+
+    positions[offset] = droneBasePositions[offset] + groupDriftX +
+      Math.sin(time * frequency * 0.68 + phase * 1.21) * horizontalAmplitude;
+    positions[offset + 1] = droneBasePositions[offset + 1] + groupBob +
+      Math.sin(time * frequency + phase) * amplitude;
+    positions[offset + 2] = droneBasePositions[offset + 2] + groupDriftZ +
+      Math.cos(time * frequency * 0.73 + phase * 0.87) * horizontalAmplitude;
+  }
+  dronePositionAttribute.needsUpdate = true;
 }
 
 let frameCount = 0;
@@ -1800,12 +1828,12 @@ function animate(now) {
     updateIntro(now);
     if (!state.cinematic && !state.intro && !state.introCameraReturn && !state.cameraReturn) controls.update();
     updateTransition(showTime);
+    updateDroneRenderPositions(showTime);
     updateCinematicCamera(showTime);
     updateCameraReturn(now);
     updateCinematicShow(showTime);
     updateMusicLevel(now);
   }
-  droneMaterial.uniforms.uTime.value = now * 0.001;
   droneMaterial.uniforms.uAudioLevel.value = state.audioLevel;
 
   if (beaconGeometry && now - lastBeaconUpdate > 150) {
@@ -1915,7 +1943,14 @@ window.skypixelStats = () => ({
   activeDrones: state.activeCount,
   capacity: state.count,
   pixelRatio: renderer.getPixelRatio(),
-  hoverTime: Number((performance.now() / 1000).toFixed(2)),
+  hoverTime: Number((getShowTime() / 1000).toFixed(2)),
+  hoverScale: Number(state.hoverScale.toFixed(3)),
+  hoverProbe: {
+    base: Array.from(droneBasePositions.slice(0, 3)),
+    rendered: Array.from(dronePositionAttribute.array.slice(0, 3)),
+    phase: Number(droneHoverPhase[0].toFixed(3)),
+    frequency: Number(droneHoverFrequency[0].toFixed(3))
+  },
   transition: state.transition?.kind ?? null,
   showRunning: Boolean(state.cinematic),
   showPaused: state.pausedAt !== null,
