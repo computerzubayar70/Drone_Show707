@@ -130,9 +130,25 @@ scene.add(moonLight);
 const city = new THREE.Group();
 scene.add(city);
 const cityBuildingBounds = [];
+const ROAD_GRID = [-420, -210, 0, 210, 420];
+const ROAD_WIDTH = 30;
+const ROAD_BUILDING_CLEARANCE = 48;
 let beaconGeometry;
+let windowInstances;
+let windowInstancesCount = 0;
+let lastWindowFlickerAt = 0;
 const animatedBeaconColor = new THREE.Color();
 let lastBeaconUpdate = 0;
+const concertSearchlights = [];
+const fireworkSlots = [];
+let fireworkGeometry;
+let fireworkMaterial;
+let fireworkAttributes;
+let fireworkSerial = 0;
+let nextFireworkAt = 0;
+let ambientParticleMaterial;
+let lastEnvironmentTime = 0;
+let lastSignalUpdate = 0;
 
 function createStars() {
   const count = 1100;
@@ -149,6 +165,13 @@ function createStars() {
     new THREE.PointsMaterial({ color: 0xcbdcff, size: 1.25, transparent: true, opacity: 0.78 })
   );
   scene.add(stars);
+}
+
+function isRoadCorridor(x, z) {
+  return ROAD_GRID.some(coordinate =>
+    Math.abs(x - coordinate) < ROAD_BUILDING_CLEARANCE ||
+    Math.abs(z - coordinate) < ROAD_BUILDING_CLEARANCE
+  );
 }
 
 function createCity() {
@@ -198,7 +221,7 @@ function createCity() {
     145
   );
   let mastCount = 0;
-  const windowInstances = new THREE.InstancedMesh(
+  windowInstances = new THREE.InstancedMesh(
     new THREE.BoxGeometry(1, 1, 1),
     new THREE.MeshBasicMaterial({ color: 0xffffff }),
     16000
@@ -220,7 +243,7 @@ function createCity() {
     const radius = 145 + Math.random() * 370;
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
-    if (Math.abs(x) < 112 && z < 70) continue;
+    if ((Math.abs(x) < 112 && z < 70) || isRoadCorridor(x, z)) continue;
 
     const centerY = -62 + height / 2;
     cityBuildingBounds.push({
@@ -228,7 +251,9 @@ function createCity() {
       maxX: x + width / 2,
       minZ: z - depth / 2,
       maxZ: z + depth / 2,
-      roof: centerY + height / 2
+      roof: centerY + height / 2,
+      x,
+      z
     });
     const materialIndex = i % buildingInstances.length;
     const instanceIndex = buildingInstanceCounts[materialIndex]++;
@@ -285,8 +310,12 @@ function createCity() {
   city.add(mastInstances);
 
   windowInstances.count = windowCount;
+  windowInstancesCount = windowCount;
   windowInstances.instanceMatrix.needsUpdate = true;
-  if (windowInstances.instanceColor) windowInstances.instanceColor.needsUpdate = true;
+  if (windowInstances.instanceColor) {
+    windowInstances.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    windowInstances.instanceColor.needsUpdate = true;
+  }
   windowInstances.computeBoundingSphere();
   city.add(windowInstances);
 
@@ -308,7 +337,7 @@ function createCity() {
   ));
 
   const cloudMaterial = new THREE.MeshBasicMaterial({
-    color: 0x7382a8, transparent: true, opacity: 0.075, depthWrite: false
+    color: 0x7382a8, transparent: true, opacity: 0.025, depthWrite: false
   });
   const cloudInstances = new THREE.InstancedMesh(
     new THREE.SphereGeometry(1, 10, 7), cloudMaterial, 70
@@ -335,8 +364,978 @@ function createCity() {
   scene.add(cloudInstances);
 }
 
+function createRoadNetwork() {
+  const roadMaterial = new THREE.MeshStandardMaterial({
+    color: 0x101827,
+    roughness: 0.62,
+    metalness: 0.36,
+    emissive: 0x030916,
+    emissiveIntensity: 0.24
+  });
+  const sidewalkMaterial = new THREE.MeshStandardMaterial({
+    color: 0x273148,
+    roughness: 0.84,
+    metalness: 0.12
+  });
+  const roadLength = 1400;
+  const roadSurface = new THREE.PlaneGeometry(ROAD_WIDTH, roadLength);
+  const horizontalSurface = new THREE.PlaneGeometry(roadLength, ROAD_WIDTH);
+  const roadCenters = ROAD_GRID.filter(coordinate => coordinate !== 0);
+  const roadPlanes = [
+    new THREE.Mesh(roadSurface, roadMaterial),
+    ...roadCenters.map(() => new THREE.Mesh(roadSurface, roadMaterial)),
+    ...ROAD_GRID.map(() => new THREE.Mesh(horizontalSurface, roadMaterial))
+  ];
+  roadPlanes.forEach((plane, index) => {
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.y = -60.4;
+    if (index <= roadCenters.length) {
+      plane.position.x = index === 0 ? 0 : roadCenters[index - 1];
+    } else {
+      plane.position.z = ROAD_GRID[index - roadCenters.length - 1];
+    }
+    city.add(plane);
+  });
+
+  const dummy = new THREE.Object3D();
+  const sidewalks = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    sidewalkMaterial,
+    ROAD_GRID.length * 4
+  );
+  let sidewalkIndex = 0;
+  ROAD_GRID.forEach(coordinate => {
+    [-1, 1].forEach(side => {
+      dummy.position.set(coordinate + side * 17.5, -59.9, 0);
+      dummy.scale.set(4, 0.55, roadLength);
+      dummy.updateMatrix();
+      sidewalks.setMatrixAt(sidewalkIndex++, dummy.matrix);
+      dummy.position.set(0, -59.9, coordinate + side * 17.5);
+      dummy.scale.set(roadLength, 0.55, 4);
+      dummy.updateMatrix();
+      sidewalks.setMatrixAt(sidewalkIndex++, dummy.matrix);
+    });
+  });
+  sidewalks.instanceMatrix.needsUpdate = true;
+  sidewalks.computeBoundingSphere();
+  city.add(sidewalks);
+
+  const solidLineMaterial = new THREE.MeshBasicMaterial({
+    color: 0xffc762,
+    transparent: true,
+    opacity: 0.82
+  });
+  const brokenLineMaterial = new THREE.MeshBasicMaterial({
+    color: 0xb9d7ee,
+    transparent: true,
+    opacity: 0.65
+  });
+  const crosswalkMaterial = new THREE.MeshBasicMaterial({
+    color: 0xd7e9ff,
+    transparent: true,
+    opacity: 0.75
+  });
+  const solidLines = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    solidLineMaterial,
+    ROAD_GRID.length * 4
+  );
+  const brokenLines = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    brokenLineMaterial,
+    1400
+  );
+  const crosswalks = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    crosswalkMaterial,
+    ROAD_GRID.length * ROAD_GRID.length * 28
+  );
+  let solidIndex = 0;
+  let brokenIndex = 0;
+  let crosswalkIndex = 0;
+  ROAD_GRID.forEach(coordinate => {
+    [-0.65, 0.65].forEach(offset => {
+      dummy.position.set(coordinate + offset, -60.28, 0);
+      dummy.scale.set(0.28, 0.08, roadLength);
+      dummy.updateMatrix();
+      solidLines.setMatrixAt(solidIndex++, dummy.matrix);
+      dummy.position.set(0, -60.28, coordinate + offset);
+      dummy.scale.set(roadLength, 0.08, 0.28);
+      dummy.updateMatrix();
+      solidLines.setMatrixAt(solidIndex++, dummy.matrix);
+    });
+
+    for (let distance = -630; distance <= 630; distance += 28) {
+      if (ROAD_GRID.some(other => Math.abs(distance - other) < 20)) continue;
+      [-9.2, 9.2].forEach(offset => {
+        dummy.position.set(coordinate + offset, -60.27, distance);
+        dummy.scale.set(0.2, 0.08, 12);
+        dummy.updateMatrix();
+        brokenLines.setMatrixAt(brokenIndex++, dummy.matrix);
+        dummy.position.set(distance, -60.27, coordinate + offset);
+        dummy.scale.set(12, 0.08, 0.2);
+        dummy.updateMatrix();
+        brokenLines.setMatrixAt(brokenIndex++, dummy.matrix);
+      });
+    }
+  });
+
+  ROAD_GRID.forEach(x => ROAD_GRID.forEach(z => {
+    [-1, 1].forEach(side => {
+      for (let stripe = 0; stripe < 7; stripe++) {
+        const offset = (stripe - 3) * 2.8;
+        dummy.position.set(x, -60.26, z + side * 12 + offset);
+        dummy.scale.set(ROAD_WIDTH - 6, 0.08, 1.05);
+        dummy.updateMatrix();
+        crosswalks.setMatrixAt(crosswalkIndex++, dummy.matrix);
+        dummy.position.set(x + side * 12 + offset, -60.26, z);
+        dummy.scale.set(1.05, 0.08, ROAD_WIDTH - 6);
+        dummy.updateMatrix();
+        crosswalks.setMatrixAt(crosswalkIndex++, dummy.matrix);
+      }
+    });
+  }));
+  solidLines.count = solidIndex;
+  brokenLines.count = brokenIndex;
+  crosswalks.count = crosswalkIndex;
+  [solidLines, brokenLines, crosswalks].forEach(instances => {
+    instances.instanceMatrix.needsUpdate = true;
+    instances.computeBoundingSphere();
+    city.add(instances);
+  });
+
+  const lampPositions = [];
+  ROAD_GRID.forEach(coordinate => {
+    for (let distance = -600; distance <= 600; distance += 180) {
+      if (ROAD_GRID.some(other => Math.abs(distance - other) < 48)) continue;
+      [-1, 1].forEach(side => {
+        lampPositions.push([coordinate + side * 21, distance]);
+        lampPositions.push([distance, coordinate + side * 21]);
+      });
+    }
+  });
+  const lampPoles = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.42, 0.68, 1, 6),
+    new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.72, roughness: 0.34 }),
+    lampPositions.length
+  );
+  const lampGlowPositions = new Float32Array(lampPositions.length * 3);
+  lampPositions.forEach(([x, z], index) => {
+    dummy.position.set(x, -53.1, z);
+    dummy.scale.set(1, 13.8, 1);
+    dummy.updateMatrix();
+    lampPoles.setMatrixAt(index, dummy.matrix);
+    lampGlowPositions.set([x, -46.1, z], index * 3);
+  });
+  lampPoles.instanceMatrix.needsUpdate = true;
+  lampPoles.computeBoundingSphere();
+  city.add(lampPoles);
+  const lampGlowGeometry = new THREE.BufferGeometry();
+  lampGlowGeometry.setAttribute("position", new THREE.BufferAttribute(lampGlowPositions, 3));
+  city.add(new THREE.Points(
+    lampGlowGeometry,
+    new THREE.PointsMaterial({
+      color: 0xffd68c,
+      size: 4.2,
+      transparent: true,
+      opacity: 0.86,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  ));
+  for (let distance = -400; distance <= 400; distance += 160) {
+    const lamp = new THREE.PointLight(0xffc887, 14, 88, 2);
+    lamp.position.set(18, -49, distance);
+    scene.add(lamp);
+  }
+}
+
+const trafficSignalLights = [];
+const trafficRoutes = [];
+const trafficDummy = new THREE.Object3D();
+let trafficBodyInstances;
+let trafficRoofInstances;
+let trafficLightGeometry;
+let trafficLightColors;
+let trafficSignalGeometry;
+let trafficSignalColors;
+
+function getTrafficSignalState(axis, time, offset) {
+  const cycle = ((time / 1000 + offset) % 24 + 24) % 24;
+  const horizontal = cycle < 9 ? "green" : cycle < 11 ? "yellow" : cycle < 20 ? "red" : "red";
+  const vertical = cycle < 11 ? "red" : cycle < 20 ? "green" : "yellow";
+  return axis === "horizontal" ? horizontal : vertical;
+}
+
+function createTrafficSystem() {
+  const signalMap = new Map();
+  const signalHeads = [];
+  const dummy = new THREE.Object3D();
+  const poleInstances = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.42, 0.62, 1, 6),
+    new THREE.MeshStandardMaterial({ color: 0x4c5972, metalness: 0.62, roughness: 0.42 }),
+    ROAD_GRID.length * ROAD_GRID.length * 2
+  );
+  const headInstances = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1, 1, 1),
+    new THREE.MeshStandardMaterial({
+      color: 0x090d18,
+      metalness: 0.2,
+      roughness: 0.42,
+      emissive: 0x050812,
+      emissiveIntensity: 0.4
+    }),
+    ROAD_GRID.length * ROAD_GRID.length * 2
+  );
+  let signalIndex = 0;
+  ROAD_GRID.forEach(x => ROAD_GRID.forEach(z => {
+    const signal = {
+      x,
+      z,
+      offset: ((x + 420) * 0.014 + (z + 420) * 0.009) % 24,
+      occupiedBy: null,
+      occupiedUntil: 0,
+      bulbStart: trafficSignalLights.length
+    };
+    [
+      { axis: "horizontal", x: x + 17, z: z + 15 },
+      { axis: "vertical", x: x - 17, z: z - 15 }
+    ].forEach(head => {
+      dummy.position.set(head.x, -55.4, head.z);
+      dummy.scale.set(0.72, 13.2, 0.72);
+      dummy.updateMatrix();
+      poleInstances.setMatrixAt(signalIndex, dummy.matrix);
+      dummy.position.set(head.x, -47.8, head.z);
+      dummy.scale.set(2.1, 6.1, 1.65);
+      dummy.updateMatrix();
+      headInstances.setMatrixAt(signalIndex, dummy.matrix);
+      signalHeads.push({ ...head, signal, bulbStart: trafficSignalLights.length });
+      [-45.9, -47.8, -49.7].forEach(y => trafficSignalLights.push(head.x, y, head.z));
+      signalIndex++;
+    });
+    signalMap.set(`${x}:${z}`, signal);
+  }));
+  [poleInstances, headInstances].forEach(instances => {
+    instances.instanceMatrix.needsUpdate = true;
+    instances.computeBoundingSphere();
+    city.add(instances);
+  });
+  trafficSignalGeometry = new THREE.BufferGeometry();
+  trafficSignalGeometry.setAttribute(
+    "position",
+    new THREE.Float32BufferAttribute(trafficSignalLights, 3)
+  );
+  trafficSignalColors = new Float32Array(trafficSignalLights.length);
+  trafficSignalGeometry.setAttribute("color", new THREE.BufferAttribute(trafficSignalColors, 3));
+  scene.add(new THREE.Points(
+    trafficSignalGeometry,
+    new THREE.PointsMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      size: 3.8,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  ));
+
+  const createRoute = (x0, x1, z0, z1) => {
+    const vertices = [{ x: x0, z: z0 }, { x: x1, z: z0 }, { x: x1, z: z1 }, { x: x0, z: z1 }];
+    const segments = [];
+    let length = 0;
+    const laneOffset = 4.8;
+    const turnRadius = 13;
+    const corners = vertices.map((vertex, index) => {
+      const previous = vertices[(index + vertices.length - 1) % vertices.length];
+      const next = vertices[(index + 1) % vertices.length];
+      const incomingLength = Math.hypot(vertex.x - previous.x, vertex.z - previous.z);
+      const outgoingLength = Math.hypot(next.x - vertex.x, next.z - vertex.z);
+      const incomingX = (vertex.x - previous.x) / incomingLength;
+      const incomingZ = (vertex.z - previous.z) / incomingLength;
+      const outgoingX = (next.x - vertex.x) / outgoingLength;
+      const outgoingZ = (next.z - vertex.z) / outgoingLength;
+      const rightIncomingX = -incomingZ;
+      const rightIncomingZ = incomingX;
+      const rightOutgoingX = -outgoingZ;
+      const rightOutgoingZ = outgoingX;
+      return {
+        entry: {
+          x: vertex.x - incomingX * turnRadius + rightIncomingX * laneOffset,
+          z: vertex.z - incomingZ * turnRadius + rightIncomingZ * laneOffset
+        },
+        exit: {
+          x: vertex.x + outgoingX * turnRadius + rightOutgoingX * laneOffset,
+          z: vertex.z + outgoingZ * turnRadius + rightOutgoingZ * laneOffset
+        },
+        control: {
+          x: vertex.x + (rightIncomingX + rightOutgoingX) * laneOffset,
+          z: vertex.z + (rightIncomingZ + rightOutgoingZ) * laneOffset
+        },
+        signal: signalMap.get(`${vertex.x}:${vertex.z}`)
+      };
+    });
+    const addSegment = (start, end, axis, signal, releasesSignal = false) => {
+      const dx = end.x - start.x;
+      const dz = end.z - start.z;
+      const segmentLength = Math.hypot(dx, dz);
+      segments.push({
+        fromX: start.x,
+        fromZ: start.z,
+        toX: end.x,
+        toZ: end.z,
+        dx: dx / segmentLength,
+        dz: dz / segmentLength,
+        length: segmentLength,
+        endDistance: length + segmentLength,
+        axis,
+        signal,
+        releasesSignal
+      });
+      length += segmentLength;
+    };
+    for (let i = 0; i < vertices.length; i++) {
+      const nextIndex = (i + 1) % vertices.length;
+      const nextCorner = corners[nextIndex];
+      const axis = Math.abs(vertices[nextIndex].x - vertices[i].x) > 0 ? "horizontal" : "vertical";
+      addSegment(corners[i].exit, nextCorner.entry, axis, nextCorner.signal);
+      const corner = nextCorner;
+      const previousPoint = corner.entry;
+      const arcSteps = 4;
+      for (let step = 1; step <= arcSteps; step++) {
+        const t = step / arcSteps;
+        const inverse = 1 - t;
+        const point = {
+          x: inverse * inverse * corner.entry.x +
+            2 * inverse * t * corner.control.x + t * t * corner.exit.x,
+          z: inverse * inverse * corner.entry.z +
+            2 * inverse * t * corner.control.z + t * t * corner.exit.z
+        };
+        const arcStart = step === 1 ? previousPoint : segments[segments.length - 1];
+        const start = step === 1
+          ? arcStart
+          : { x: arcStart.toX, z: arcStart.toZ };
+        addSegment(start, point, axis, corner.signal, step === arcSteps);
+      }
+    }
+    return { segments, length, vehicles: [] };
+  };
+
+  ROAD_GRID.slice(0, -1).forEach((x0, column) => {
+    ROAD_GRID.slice(0, -1).forEach((z0, row) => {
+      const x1 = ROAD_GRID[column + 1];
+      const z1 = ROAD_GRID[row + 1];
+      trafficRoutes.push(createRoute(x0, x1, z0, z1));
+    });
+  });
+
+  const vehicleTypes = [
+    { name: "car", width: 3.6, height: 1.7, length: 6.8 },
+    { name: "taxi", width: 3.8, height: 1.8, length: 7.1 },
+    { name: "delivery", width: 4.3, height: 2.6, length: 8.6 },
+    { name: "bus", width: 6.2, height: 3.3, length: 13.5 }
+  ];
+  const bodyPalette = [0x398bd1, 0xe7edf5, 0x941f42, 0x48a99b, 0x454a59, 0xd87e3f];
+  trafficRoutes.vehicles = [];
+  trafficRoutes.forEach((route, routeIndex) => {
+    for (let vehicleIndex = 0; vehicleIndex < 2; vehicleIndex++) {
+      const type = vehicleIndex === 1 && routeIndex % 4 === 0
+        ? vehicleTypes[3]
+        : vehicleIndex === 0 && routeIndex % 3 === 0
+          ? vehicleTypes[1]
+          : vehicleIndex === 0 && routeIndex % 5 === 0
+            ? vehicleTypes[2]
+            : vehicleTypes[0];
+      const vehicle = {
+        route,
+        type,
+        distance: route.length * (vehicleIndex / 2) + (routeIndex * 17) % 60,
+        speed: 9 + Math.random() * 5,
+        bodyColor: type.name === "taxi" ? 0xe9b933 :
+          type.name === "delivery" ? 0xe4e9f2 :
+            type.name === "bus" ? 0x2a728f :
+              bodyPalette[Math.floor(Math.random() * bodyPalette.length)],
+        roofColor: type.name === "taxi" ? 0xffd45e :
+          type.name === "delivery" ? 0x60758e :
+            type.name === "bus" ? 0x8eddf0 : 0x111827,
+        segment: 0,
+        x: 0,
+        z: 0,
+        heading: 0,
+        braking: false,
+        turnSignal: false
+      };
+      route.vehicles.push(vehicle);
+      trafficRoutes.vehicles.push(vehicle);
+    }
+  });
+
+  const vehicleCount = trafficRoutes.vehicles.length;
+  const vehicleGeometry = new THREE.BoxGeometry(1, 1, 1);
+  trafficBodyInstances = new THREE.InstancedMesh(
+    vehicleGeometry,
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      metalness: 0.36,
+      roughness: 0.3,
+      emissive: 0x06080d,
+      emissiveIntensity: 0.5
+    }),
+    vehicleCount
+  );
+  trafficRoofInstances = new THREE.InstancedMesh(
+    vehicleGeometry,
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      metalness: 0.22,
+      roughness: 0.38,
+      emissive: 0x020407,
+      emissiveIntensity: 0.4
+    }),
+    vehicleCount
+  );
+  trafficLightGeometry = new THREE.BufferGeometry();
+  const vehicleLightPositions = new Float32Array(vehicleCount * 8 * 3);
+  trafficLightColors = new Float32Array(vehicleLightPositions.length);
+  trafficLightGeometry.setAttribute("position", new THREE.BufferAttribute(vehicleLightPositions, 3));
+  trafficLightGeometry.setAttribute("color", new THREE.BufferAttribute(trafficLightColors, 3));
+  const lightPoints = new THREE.Points(
+    trafficLightGeometry,
+    new THREE.PointsMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      size: 3.1,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+  );
+  scene.add(trafficBodyInstances, trafficRoofInstances, lightPoints);
+  trafficBodyInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  trafficRoofInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  trafficBodyInstances.frustumCulled = false;
+  trafficRoofInstances.frustumCulled = false;
+  trafficRoutes.vehicles.forEach((vehicle, index) => {
+    trafficBodyInstances.setColorAt(index, new THREE.Color(vehicle.bodyColor));
+    trafficRoofInstances.setColorAt(index, new THREE.Color(vehicle.roofColor));
+  });
+  trafficBodyInstances.instanceColor.needsUpdate = true;
+  trafficRoofInstances.instanceColor.needsUpdate = true;
+
+  updateTrafficSignals(0, signalHeads);
+  trafficRoutes.signalHeads = signalHeads;
+}
+
+function updateTrafficSignals(time, signalHeads = trafficRoutes.signalHeads || []) {
+  let colorIndex = 0;
+  signalHeads.forEach(head => {
+    const signalState = getTrafficSignalState(head.axis, time, head.signal.offset);
+    const colors = [
+      signalState === "red" ? [1, 0.04, 0.025] : [0.11, 0.025, 0.025],
+      signalState === "yellow" ? [1, 0.55, 0.035] : [0.12, 0.07, 0.02],
+      signalState === "green" ? [0.04, 1, 0.25] : [0.02, 0.1, 0.045]
+    ];
+    colors.forEach(color => {
+      trafficSignalColors[colorIndex++] = color[0];
+      trafficSignalColors[colorIndex++] = color[1];
+      trafficSignalColors[colorIndex++] = color[2];
+    });
+  });
+  if (trafficSignalGeometry) trafficSignalGeometry.attributes.color.needsUpdate = true;
+}
+
+function updateTraffic(time, deltaSeconds) {
+  if (!trafficBodyInstances || !trafficRoutes.vehicles) return;
+  const dummy = trafficDummy;
+  const positions = trafficLightGeometry.attributes.position.array;
+  const lightColors = trafficLightGeometry.attributes.color.array;
+  trafficRoutes.vehicles.forEach((vehicle, vehicleIndex) => {
+    const route = vehicle.route;
+    let segmentIndex = route.segments.findIndex(segment => vehicle.distance < segment.endDistance);
+    if (segmentIndex < 0) segmentIndex = route.segments.length - 1;
+    let segment = route.segments[segmentIndex];
+    let distanceToEnd = segment.endDistance - vehicle.distance;
+    let allowedToProceed = true;
+    if (segment.signal) {
+      const signal = segment.signal;
+      if (signal.occupiedUntil <= time) {
+        signal.occupiedBy = null;
+        signal.occupiedUntil = 0;
+      }
+      if (signal.occupiedBy === vehicle) {
+        allowedToProceed = true;
+      } else if (signal.occupiedUntil > time) {
+        allowedToProceed = false;
+      } else {
+        const signalState = getTrafficSignalState(segment.axis, time, signal.offset);
+        allowedToProceed = signalState === "green" || (signalState === "yellow" && distanceToEnd < 14);
+        if (allowedToProceed && distanceToEnd < 24) {
+          signal.occupiedBy = vehicle;
+          signal.occupiedUntil = time + 8000;
+        }
+      }
+    }
+    let targetSpeed = vehicle.speed;
+    if (!allowedToProceed) {
+      targetSpeed = distanceToEnd > 36 ? vehicle.speed : distanceToEnd > 11
+        ? vehicle.speed * (distanceToEnd - 11) / 25
+        : 0;
+    }
+    const routeVehicles = route.vehicles;
+    routeVehicles.forEach(other => {
+      if (other === vehicle) return;
+      const gap = (other.distance - vehicle.distance + route.length) % route.length;
+      if (gap > 0 && gap < 28) {
+        targetSpeed = Math.min(targetSpeed, Math.max(0, (gap - 8) * 0.65));
+      }
+    });
+    vehicle.braking = targetSpeed < vehicle.speed * 0.48;
+    vehicle.currentSpeed = targetSpeed;
+    if (segment.releasesSignal && segment.signal?.occupiedBy === vehicle &&
+      distanceToEnd <= targetSpeed * deltaSeconds) {
+      segment.signal.occupiedBy = null;
+      segment.signal.occupiedUntil = time + 1200;
+    }
+    vehicle.distance = (vehicle.distance + targetSpeed * deltaSeconds) % route.length;
+    segmentIndex = route.segments.findIndex(candidate => vehicle.distance < candidate.endDistance);
+    if (segmentIndex < 0) segmentIndex = route.segments.length - 1;
+    segment = route.segments[segmentIndex];
+    const segmentStart = segment.endDistance - segment.length;
+    const along = THREE.MathUtils.clamp((vehicle.distance - segmentStart) / segment.length, 0, 1);
+    vehicle.x = THREE.MathUtils.lerp(segment.fromX, segment.toX, along);
+    vehicle.z = THREE.MathUtils.lerp(segment.fromZ, segment.toZ, along);
+    const targetHeading = Math.atan2(segment.dx, segment.dz);
+    let headingDelta = ((targetHeading - vehicle.heading + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+    vehicle.heading += headingDelta * Math.min(1, deltaSeconds * 3.8);
+    const { width, height, length } = vehicle.type;
+    dummy.position.set(vehicle.x, -60.3 + height / 2, vehicle.z);
+    dummy.rotation.set(0, vehicle.heading, 0);
+    dummy.scale.set(width, height, length);
+    dummy.updateMatrix();
+    trafficBodyInstances.setMatrixAt(vehicleIndex, dummy.matrix);
+    dummy.position.y = -60.3 + height * 0.88;
+    dummy.scale.set(width * 0.72, height * 0.36, length * 0.62);
+    dummy.updateMatrix();
+    trafficRoofInstances.setMatrixAt(vehicleIndex, dummy.matrix);
+
+    const cos = Math.cos(vehicle.heading);
+    const sin = Math.sin(vehicle.heading);
+    const rightX = cos;
+    const rightZ = -sin;
+    const frontX = sin;
+    const frontZ = cos;
+    const halfLength = length * 0.43;
+    const sideOffset = width * 0.34;
+    const y = -60.3 + height * 0.84;
+    const lightBase = vehicleIndex * 24;
+    const lightOffsets = [
+      [frontX * halfLength + rightX * sideOffset, frontZ * halfLength + rightZ * sideOffset],
+      [frontX * halfLength - rightX * sideOffset, frontZ * halfLength - rightZ * sideOffset],
+      [-frontX * halfLength + rightX * sideOffset, -frontZ * halfLength + rightZ * sideOffset],
+      [-frontX * halfLength - rightX * sideOffset, -frontZ * halfLength - rightZ * sideOffset],
+      [frontX * halfLength + rightX * sideOffset, frontZ * halfLength + rightZ * sideOffset],
+      [frontX * halfLength - rightX * sideOffset, frontZ * halfLength - rightZ * sideOffset],
+      [-frontX * halfLength + rightX * sideOffset, -frontZ * halfLength + rightZ * sideOffset],
+      [-frontX * halfLength - rightX * sideOffset, -frontZ * halfLength - rightZ * sideOffset]
+    ];
+    const nextDistance = segment.endDistance - vehicle.distance;
+    vehicle.turnSignal = nextDistance < 24;
+    lightOffsets.forEach(([xOffset, zOffset], lightIndex) => {
+      positions[lightBase + lightIndex * 3] = vehicle.x + xOffset;
+      positions[lightBase + lightIndex * 3 + 1] = y;
+      positions[lightBase + lightIndex * 3 + 2] = vehicle.z + zOffset;
+      const colorOffset = lightBase + lightIndex * 3;
+      let color;
+      if (lightIndex < 2) color = vehicle.type.name === "taxi" ? [1, 0.72, 0.24] : [0.78, 0.9, 1];
+      else if (lightIndex < 4) color = vehicle.braking ? [1, 0.055, 0.025] : [0.58, 0.025, 0.035];
+      else color = vehicle.turnSignal && Math.sin(time * 0.012 + vehicleIndex) > 0
+        ? [1, 0.42, 0.035]
+        : [0.1, 0.06, 0.02];
+      lightColors[colorOffset] = color[0];
+      lightColors[colorOffset + 1] = color[1];
+      lightColors[colorOffset + 2] = color[2];
+    });
+  });
+  trafficBodyInstances.instanceMatrix.needsUpdate = true;
+  trafficRoofInstances.instanceMatrix.needsUpdate = true;
+  trafficLightGeometry.attributes.position.needsUpdate = true;
+  trafficLightGeometry.attributes.color.needsUpdate = true;
+  if (time - lastSignalUpdate > 220) {
+    updateTrafficSignals(time);
+    lastSignalUpdate = time;
+  }
+}
+
+function createConcertSearchlights() {
+  const colors = [0x258cff, 0x15d7ff, 0x895cff, 0xff4faa, 0xc5eaff, 0x4a6dff, 0x31ffe1, 0xe9a5ff];
+  const buildings = cityBuildingBounds
+    .filter(building => building.roof > 4)
+    .sort((a, b) => b.roof - a.roof);
+  const count = Math.min(8, buildings.length);
+  const beamHeight = 620;
+  const beamGeometry = new THREE.ConeGeometry(1, 1, 18, 1, true);
+  for (let i = 0; i < count; i++) {
+    const building = buildings[Math.floor((i + 0.5) * buildings.length / count)];
+    const source = new THREE.Vector3(building.x, building.roof + 2, building.z);
+    const color = new THREE.Color(colors[i % colors.length]);
+    const spotlight = new THREE.SpotLight(color, 34, 900, 0.28, 0.72, 1.4);
+    spotlight.position.copy(source);
+    spotlight.castShadow = false;
+    scene.add(spotlight, spotlight.target);
+    const beam = new THREE.Mesh(
+      beamGeometry,
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.045,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      })
+    );
+    beam.scale.set(48, beamHeight, 48);
+    beam.renderOrder = 1;
+    scene.add(beam);
+    const outward = new THREE.Vector3(source.x, 0, source.z - AIRSPACE.z);
+    if (outward.lengthSq() < 1) outward.set(1, 0, 0);
+    outward.normalize();
+    concertSearchlights.push({
+      source,
+      outward,
+      spotlight,
+      beam,
+      phase: i * 1.73,
+      color,
+      height: beamHeight
+    });
+  }
+}
+
+function updateConcertSearchlights(time) {
+  const up = new THREE.Vector3(0, 1, 0);
+  concertSearchlights.forEach(light => {
+    const phase = time * 0.00019 + light.phase;
+    const sweep = Math.sin(phase) * 0.38;
+    const direction = new THREE.Vector3(
+      light.outward.x * 0.58 - light.outward.z * sweep,
+      0.82 + Math.sin(phase * 0.7) * 0.08,
+      light.outward.z * 0.58 + light.outward.x * sweep
+    ).normalize();
+    light.spotlight.target.position.copy(light.source).addScaledVector(direction, light.height);
+    light.spotlight.target.updateMatrixWorld();
+    light.beam.position.copy(light.source).addScaledVector(direction, light.height * 0.5);
+    light.beam.quaternion.setFromUnitVectors(up, direction.clone().negate());
+    const pulse = 0.86 + Math.sin(phase * 1.2) * 0.14;
+    light.spotlight.intensity = 30 * pulse;
+    light.beam.material.opacity = 0.12 * pulse;
+  });
+}
+
+function createAtmosphericParticles() {
+  const count = 520;
+  const positions = new Float32Array(count * 3);
+  const sizes = new Float32Array(count);
+  const phases = new Float32Array(count);
+  const speeds = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = (Math.random() - 0.5) * 1120;
+    positions[i * 3 + 1] = -48 + Math.random() * 245;
+    positions[i * 3 + 2] = (Math.random() - 0.5) * 950;
+    sizes[i] = 0.8 + Math.random() * 1.3;
+    phases[i] = Math.random() * 120;
+    speeds[i] = 0.8 + Math.random() * 2;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+  geometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
+  geometry.setAttribute("aSpeed", new THREE.BufferAttribute(speeds, 1));
+  ambientParticleMaterial = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() }
+    },
+    vertexShader: `
+      attribute float aSize;
+      attribute float aPhase;
+      attribute float aSpeed;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      varying float vAlpha;
+      void main() {
+        vec3 p = position;
+        p.y += mod(uTime * aSpeed + aPhase, 64.0) - 32.0;
+        p.x += sin(uTime * 0.18 + aPhase) * 1.6;
+        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        gl_PointSize = clamp(aSize * uPixelRatio * (360.0 / max(30.0, -mvPosition.z)), 1.0, 5.0);
+        vAlpha = 0.28 + 0.22 * sin(uTime * 0.8 + aPhase);
+      }
+    `,
+    fragmentShader: `
+      varying float vAlpha;
+      void main() {
+        float distanceFromCenter = length(gl_PointCoord - vec2(0.5));
+        float glow = 1.0 - smoothstep(0.04, 0.5, distanceFromCenter);
+        gl_FragColor = vec4(0.43, 0.76, 1.0, vAlpha * glow);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `
+  });
+  const particles = new THREE.Points(geometry, ambientParticleMaterial);
+  particles.frustumCulled = false;
+  scene.add(particles);
+}
+
+function createFireworkSystem() {
+  const slotCount = 8;
+  const particlesPerFirework = 128;
+  const total = slotCount * particlesPerFirework;
+  const positions = new Float32Array(total * 3);
+  const colors = new Float32Array(total * 3);
+  const opacity = new Float32Array(total);
+  const sizes = new Float32Array(total);
+  fireworkGeometry = new THREE.BufferGeometry();
+  fireworkGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  fireworkGeometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 3));
+  fireworkGeometry.setAttribute("aOpacity", new THREE.BufferAttribute(opacity, 1));
+  fireworkGeometry.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+  fireworkAttributes = { positions, colors, opacity, sizes, particlesPerFirework };
+  fireworkMaterial = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: { uPixelRatio: { value: renderer.getPixelRatio() } },
+    vertexShader: `
+      attribute vec3 aColor;
+      attribute float aOpacity;
+      attribute float aSize;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      varying float vOpacity;
+      void main() {
+        vColor = aColor;
+        vOpacity = aOpacity;
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        gl_PointSize = clamp(aSize * uPixelRatio * (520.0 / max(24.0, -mvPosition.z)), 2.0, 18.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vOpacity;
+      void main() {
+        float distanceFromCenter = length(gl_PointCoord - vec2(0.5));
+        float glow = 1.0 - smoothstep(0.02, 0.5, distanceFromCenter);
+        gl_FragColor = vec4(vColor, vOpacity * glow);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `
+  });
+  const particles = new THREE.Points(fireworkGeometry, fireworkMaterial);
+  particles.frustumCulled = false;
+  scene.add(particles);
+  for (let i = 0; i < slotCount; i++) {
+    fireworkSlots.push({ active: false, particles: [] });
+  }
+}
+
+function spawnFirework(colorValue, large = false) {
+  const slot = fireworkSlots.find(candidate => !candidate.active);
+  if (!slot) return false;
+  const styles = ["burst", "starburst", "ring", "cascade", "golden", "multicolor", "ground", "distant"];
+  const style = styles[fireworkSerial++ % styles.length];
+  const palette = [0xff4a75, 0x36dfff, 0x8c65ff, 0xffc957, 0x54f0a3, 0xf6e8ff];
+  const chosenColor = colorValue ? new THREE.Color(colorValue) : new THREE.Color(palette[Math.floor(Math.random() * palette.length)]);
+  const side = Math.random() < 0.5 ? -1 : 1;
+  camera.updateMatrixWorld();
+  const cameraRight = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+  cameraRight.y = 0;
+  if (cameraRight.lengthSq() < 0.01) cameraRight.set(1, 0, 0);
+  cameraRight.normalize();
+  const lateralDistance = 320 + Math.random() * 70;
+  const origin = new THREE.Vector3(
+    cameraRight.x * side * lateralDistance,
+    -57,
+    AIRSPACE.z + cameraRight.z * side * lateralDistance
+  );
+  const isGround = style === "ground";
+  const apex = new THREE.Vector3(
+    origin.x + cameraRight.x * side * 22,
+    isGround ? -12 : 325 + Math.random() * 75,
+    origin.z + cameraRight.z * side * 22
+  );
+  const launchDuration = isGround ? 0.55 : 1.35 + Math.random() * 0.35;
+  const particleCount = fireworkAttributes.particlesPerFirework - 8;
+  slot.active = true;
+  slot.style = style;
+  slot.startedAt = getShowTime();
+  slot.launchDuration = launchDuration;
+  slot.origin = origin;
+  slot.apex = apex;
+  slot.explodeAt = null;
+  slot.particles = [];
+  slot.large = large;
+  slot.baseIndex = fireworkSlots.indexOf(slot) * fireworkAttributes.particlesPerFirework;
+  for (let i = 0; i < particleCount; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const elevation = Math.acos(2 * Math.random() - 1);
+    const speed = (large ? 42 : 30) + Math.random() * (large ? 55 : 42);
+    let vx = Math.sin(elevation) * Math.cos(angle) * speed;
+    let vy = Math.cos(elevation) * speed;
+    let vz = Math.sin(elevation) * Math.sin(angle) * speed;
+    if (style === "ring") {
+      vx = Math.cos(angle) * speed;
+      vy = (Math.random() - 0.5) * 7;
+      vz = Math.sin(angle) * speed;
+    } else if (style === "cascade") {
+      vy = 8 + Math.random() * 28;
+    } else if (style === "starburst") {
+      const spikes = 8;
+      const spikeAngle = Math.round(angle / (Math.PI * 2) * spikes) / spikes * Math.PI * 2;
+      vx = Math.sin(elevation) * Math.cos(spikeAngle) * speed;
+      vz = Math.sin(elevation) * Math.sin(spikeAngle) * speed;
+    }
+    let particleColor = chosenColor;
+    if (style === "golden" || style === "cascade") particleColor = new THREE.Color(0xffc34f);
+    if (style === "multicolor") particleColor = new THREE.Color(palette[Math.floor(Math.random() * palette.length)]);
+    if (style === "starburst" && i % 8 === 0) particleColor = new THREE.Color(0xffffff);
+    slot.particles.push({
+      vx,
+      vy,
+      vz,
+      life: 1.7 + Math.random() * 1.7,
+      size: (large ? 2.8 : 2.1) + Math.random() * (large ? 2.5 : 1.6),
+      color: particleColor,
+      gravity: style === "cascade" ? 25 : 17
+    });
+  }
+  const positions = fireworkAttributes.positions;
+  const opacity = fireworkAttributes.opacity;
+  for (let i = 0; i < fireworkAttributes.particlesPerFirework; i++) {
+    opacity[slot.baseIndex + i] = 0;
+    positions[(slot.baseIndex + i) * 3 + 1] = -10000;
+  }
+  return true;
+}
+
+function updateFireworks(time) {
+  if (!fireworkAttributes) return;
+  if (!nextFireworkAt) nextFireworkAt = time + 1700;
+  if (time >= nextFireworkAt) {
+    spawnFirework();
+    nextFireworkAt = time + (7800 + Math.random() * 5200);
+  }
+  const { positions, colors, opacity, sizes, particlesPerFirework } = fireworkAttributes;
+  fireworkSlots.forEach(slot => {
+    if (!slot.active) return;
+    const age = Math.max(0, (time - slot.startedAt) / 1000);
+    const base = slot.baseIndex;
+    if (age < slot.launchDuration) {
+      const progress = age / slot.launchDuration;
+      for (let trail = 0; trail < 8; trail++) {
+        const trailProgress = Math.max(0, progress - trail * 0.045);
+        const index = base + trail;
+        positions[index * 3] = THREE.MathUtils.lerp(slot.origin.x, slot.apex.x, trailProgress);
+        positions[index * 3 + 1] = THREE.MathUtils.lerp(slot.origin.y, slot.apex.y, trailProgress);
+        positions[index * 3 + 2] = THREE.MathUtils.lerp(slot.origin.z, slot.apex.z, trailProgress);
+        colors[index * 3] = 1;
+        colors[index * 3 + 1] = 0.8;
+        colors[index * 3 + 2] = 0.42;
+        opacity[index] = (1 - trail / 8) * (0.7 + Math.sin(time * 0.02) * 0.16);
+        sizes[index] = 3.2 - trail * 0.18;
+      }
+      return;
+    }
+    if (slot.explodeAt === null) slot.explodeAt = slot.startedAt + slot.launchDuration * 1000;
+    const burstAge = Math.max(0, (time - slot.explodeAt) / 1000);
+    if (burstAge > 4.1) {
+      slot.active = false;
+      for (let i = 0; i < particlesPerFirework; i++) opacity[base + i] = 0;
+      return;
+    }
+    for (let i = 0; i < slot.particles.length; i++) {
+      const particle = slot.particles[i];
+      const index = base + i + 8;
+      const particleAge = burstAge;
+      const fade = Math.max(0, 1 - particleAge / particle.life);
+      positions[index * 3] = slot.apex.x + particle.vx * particleAge;
+      positions[index * 3 + 1] = slot.apex.y + particle.vy * particleAge -
+        0.5 * particle.gravity * particleAge * particleAge;
+      positions[index * 3 + 2] = slot.apex.z + particle.vz * particleAge;
+      colors[index * 3] = particle.color.r;
+      colors[index * 3 + 1] = particle.color.g;
+      colors[index * 3 + 2] = particle.color.b;
+      opacity[index] = fade * Math.min(1, particleAge * 6);
+      sizes[index] = particle.size * (slot.style === "distant" ? 0.65 : 1);
+    }
+  });
+  fireworkGeometry.attributes.position.needsUpdate = true;
+  fireworkGeometry.attributes.aColor.needsUpdate = true;
+  fireworkGeometry.attributes.aOpacity.needsUpdate = true;
+  fireworkGeometry.attributes.aSize.needsUpdate = true;
+}
+
+function getCurrentFormationColor() {
+  if (droneGeometry && state.activeCount > 0) {
+    const colors = droneGeometry.attributes.color.array;
+    return new THREE.Color(colors[0], colors[1], colors[2]);
+  }
+  return new THREE.Color(0x27dfff);
+}
+
+function updateAnimatedWindows(time) {
+  if (!windowInstances || !windowInstancesCount || time - lastWindowFlickerAt < 360) return;
+  const palette = [0xffc96e, 0x78d8ff, 0xb7e6ff, 0x9d8aff, 0x25314b];
+  const color = new THREE.Color();
+  const changes = Math.min(28, windowInstancesCount);
+  for (let i = 0; i < changes; i++) {
+    const index = Math.floor(Math.random() * windowInstancesCount);
+    color.setHex(palette[Math.floor(Math.random() * palette.length)]);
+    windowInstances.setColorAt(index, color);
+  }
+  if (windowInstances.instanceColor) windowInstances.instanceColor.needsUpdate = true;
+  lastWindowFlickerAt = time;
+}
+
+function updateCityEnvironment(time) {
+  const deltaSeconds = lastEnvironmentTime
+    ? THREE.MathUtils.clamp((time - lastEnvironmentTime) / 1000, 0, 0.05)
+    : 0.016;
+  lastEnvironmentTime = time;
+  updateTraffic(time, deltaSeconds);
+  updateConcertSearchlights(time);
+  updateFireworks(time);
+  updateAnimatedWindows(time);
+  if (ambientParticleMaterial) {
+    ambientParticleMaterial.uniforms.uTime.value = (time % 120000) * 0.001;
+    ambientParticleMaterial.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+  }
+  if (fireworkMaterial) fireworkMaterial.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+  if (beaconGeometry && time - lastBeaconUpdate > 150) {
+    const colors = beaconGeometry.attributes.color.array;
+    for (let i = 0; i < colors.length / 3; i++) {
+      animatedBeaconColor.setHSL((time * 0.00008 + i * 0.11) % 1, 0.9, 0.58);
+      colors[i * 3] = animatedBeaconColor.r;
+      colors[i * 3 + 1] = animatedBeaconColor.g;
+      colors[i * 3 + 2] = animatedBeaconColor.b;
+    }
+    beaconGeometry.attributes.color.needsUpdate = true;
+    lastBeaconUpdate = time;
+  }
+}
+
 createStars();
 createCity();
+createRoadNetwork();
+createTrafficSystem();
+createConcertSearchlights();
+createAtmosphericParticles();
+createFireworkSystem();
 
 let droneGeometry;
 let drones;
@@ -1120,6 +2119,14 @@ function updateCameraReturn(now) {
 
 function finishCinematicScene(scene) {
   if (!state.cinematic) return;
+  if (scene.action === "assemble") {
+    state.cinematic.fireworkRevealCount = (state.cinematic.fireworkRevealCount || 0) + 1;
+    if (state.cinematic.fireworkRevealCount === 1 || state.cinematic.fireworkRevealCount % 4 === 0) {
+      spawnFirework(getCurrentFormationColor(), state.cinematic.fireworkRevealCount === 1);
+    }
+  } else if (scene.action === "color" && state.cinematic.sceneIndex % 3 === 0) {
+    spawnFirework(getCurrentFormationColor());
+  }
   state.cinematic.holdUntil = getShowTime() + scene.hold;
   state.cinematic.awaitBeatSerial = state.audioBeatSerial;
   state.cinematic.beatWaitUntil = state.cinematic.holdUntil + 1400;
@@ -1281,6 +2288,7 @@ async function startCinematicShow() {
     state.cinematic.awaitBeatSerial = state.audioBeatSerial;
     state.cinematic.beatWaitUntil = state.cinematic.holdUntil + 1400;
     setStatus(`Show live · ${formation.name}`);
+    spawnFirework(getCurrentFormationColor(), true);
   };
   if (wasLanded) {
     transitionTo(formation.positions, initialColors, "takeoff", 3400, formation.activeCount, completeAssembly, "spiral");
@@ -1833,20 +2841,9 @@ function animate(now) {
     updateCameraReturn(now);
     updateCinematicShow(showTime);
     updateMusicLevel(now);
+    updateCityEnvironment(showTime);
   }
   droneMaterial.uniforms.uAudioLevel.value = state.audioLevel;
-
-  if (beaconGeometry && now - lastBeaconUpdate > 150) {
-    const colors = beaconGeometry.attributes.color.array;
-    for (let i = 0; i < colors.length / 3; i++) {
-      animatedBeaconColor.setHSL((now * 0.00008 + i * 0.11) % 1, 0.9, 0.58);
-      colors[i * 3] = animatedBeaconColor.r;
-      colors[i * 3 + 1] = animatedBeaconColor.g;
-      colors[i * 3 + 2] = animatedBeaconColor.b;
-    }
-    beaconGeometry.attributes.color.needsUpdate = true;
-    lastBeaconUpdate = now;
-  }
   renderer.render(scene, camera);
 }
 requestAnimationFrame(animate);
@@ -1960,6 +2957,19 @@ window.skypixelStats = () => ({
   musicTime: audio.currentTime,
   audioLevel: Number(state.audioLevel.toFixed(3)),
   fullscreen: document.fullscreenElement === ui.viewport,
+  city: {
+    vehicles: trafficRoutes.vehicles?.length || 0,
+    movingVehicles: trafficRoutes.vehicles?.filter(vehicle => vehicle.currentSpeed > 0.1).length || 0,
+    trafficIntersections: (trafficRoutes.signalHeads?.length || 0) / 2,
+    searchlights: concertSearchlights.length,
+    activeFireworks: fireworkSlots.filter(slot => slot.active).length,
+    visibleFireworkParticles: fireworkAttributes
+      ? fireworkAttributes.opacity.reduce((count, alpha) => count + (alpha > 0.05 ? 1 : 0), 0)
+      : 0,
+    trafficProbe: trafficRoutes.vehicles?.[0]
+      ? [Number(trafficRoutes.vehicles[0].x.toFixed(2)), Number(trafficRoutes.vehicles[0].z.toFixed(2))]
+      : null
+  },
   intro: state.intro ? Number(((performance.now() - state.intro.startedAt) / 1000).toFixed(2)) : null,
   cameraPosition: camera.position.toArray(),
   cameraTarget: controls.target.toArray(),
