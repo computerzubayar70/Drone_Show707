@@ -69,6 +69,7 @@
       <div class="cinematic-controls" id="cinematicControls" aria-label="Cinematic show controls">
         <button class="secondary-button" id="resumeShowButton" type="button">Show / Resume</button>
         <button class="secondary-button" id="pauseShowButton" type="button">Pause</button>
+        <button class="secondary-button" id="stopCinematicButton" type="button">Stop</button>
         <button class="secondary-button" id="exitShowButton" type="button">Exit fullscreen</button>
       </div>
       <div id="errorMessage" class="error-message" role="alert" hidden></div>
@@ -80,11 +81,13 @@
         <button class="secondary-button" id="poseButton">Pose</button>
         <button class="secondary-button" id="showPoseButton">Show pose</button>
         <button class="action-button start-button" id="startShowButton">Start show</button>
+        <button class="secondary-button" id="stopShowButton" type="button" disabled>Stop</button>
       </div>
       <div class="music-controls" aria-label="Optional show music">
         <label class="music-upload secondary-button" for="musicFile">Add music</label>
         <input id="musicFile" class="sr-only" type="file" accept="audio/mpeg,audio/wav,audio/ogg,.mp3,.wav,.ogg">
         <span class="music-name" id="musicName">No music</span>
+        <button class="secondary-button music-toggle" id="musicToggleButton" type="button" disabled>Play</button>
         <label class="volume-control" for="musicVolume">
           <span>Vol</span><input id="musicVolume" type="range" min="0" max="1" step="0.01" value="0.55">
         </label>

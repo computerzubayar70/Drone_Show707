@@ -155,6 +155,7 @@ button:disabled { opacity: .42; cursor: not-allowed; transform: none; box-shadow
 .start-button { min-width: 122px!important; }
 .music-controls { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .music-upload { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+.music-toggle { min-width: 56px; }
 .music-name { max-width: 92px; overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .volume-control { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .volume-control input { width: 70px; accent-color: var(--cyan); }

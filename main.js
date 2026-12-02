@@ -29,6 +29,7 @@ const ui = {
   pose: $("#poseButton"),
   showPose: $("#showPoseButton"),
   startShow: $("#startShowButton"),
+  stopShow: $("#stopShowButton"),
   takeoff: $("#takeoffButton"),
   landing: $("#landingButton"),
   fullscreen: $("#fullscreenButton"),
@@ -36,9 +37,11 @@ const ui = {
   cinematicControls: $("#cinematicControls"),
   resumeShow: $("#resumeShowButton"),
   pauseShow: $("#pauseShowButton"),
+  stopCinematic: $("#stopCinematicButton"),
   exitShow: $("#exitShowButton"),
   musicFile: $("#musicFile"),
   musicName: $("#musicName"),
+  musicToggle: $("#musicToggleButton"),
   musicVolume: $("#musicVolume"),
   viewport: $("#viewport"),
   introSkip: $("#introSkipButton")
@@ -64,7 +67,15 @@ const state = {
   musicStartPending: false,
   audioBeatSerial: 0,
   lastAudioBeatAt: 0,
-  previousAudioLevel: 0,
+  audioEnergy: { low: 0, mid: 0, high: 0, highPeak: 0, beatIntensity: 0, bpm: 0 },
+  audioTintStrength: 0,
+  bassDropSerial: 0,
+  lastBassDropAt: 0,
+  lastStrongBeatAt: 0,
+  lastBeatFireworkAt: 0,
+  lastSparkleAt: 0,
+  searchlightPulseAt: 0,
+  audioPaletteIndex: 0,
   selectedName: "SKYPIXEL",
   imageObjectUrl: null,
   musicObjectUrl: null,
@@ -75,13 +86,18 @@ const state = {
 };
 
 const audio = new Audio();
-audio.loop = true;
+audio.loop = false;
 audio.volume = Number(ui.musicVolume.value);
 let audioContext = null;
 let audioAnalyser = null;
 let audioSource = null;
 let audioSamples = null;
 let lastAudioRead = 0;
+let previousAudioBands = { low: 0, mid: 0, high: 0, overall: 0 };
+let audioEnergyBaseline = 0.035;
+let bassEnergyBaseline = 0.025;
+let recentBeatTimes = [];
+const AUDIO_PALETTE = [0x20e7ff, 0x4288ff, 0x9a63ff, 0xff55ad, 0xff476e, 0xffc857, 0x43f0bc];
 
 function setStatus(message) {
   statusText.textContent = message;
@@ -1024,9 +1040,13 @@ function updateConcertSearchlights(time) {
     light.spotlight.target.updateMatrixWorld();
     light.beam.position.copy(light.source).addScaledVector(direction, light.height * 0.5);
     light.beam.quaternion.setFromUnitVectors(up, direction.clone().negate());
+    const dropAge = (time - state.searchlightPulseAt) / 1000;
+    const dropPulse = dropAge >= 0 && dropAge < 1.4
+      ? Math.sin(Math.PI * dropAge / 1.4) * (1 - dropAge / 1.4)
+      : 0;
     const pulse = 0.86 + Math.sin(phase * 1.2) * 0.14;
-    light.spotlight.intensity = 30 * pulse;
-    light.beam.material.opacity = 0.12 * pulse;
+    light.spotlight.intensity = 30 * pulse + dropPulse * 72;
+    light.beam.material.opacity = 0.12 * pulse + dropPulse * 0.3;
   });
 }
 
@@ -1144,7 +1164,7 @@ function createFireworkSystem() {
   }
 }
 
-function spawnFirework(colorValue, large = false) {
+function spawnFirework(colorValue, large = false, immediate = false, sparkle = false) {
   const slot = fireworkSlots.find(candidate => !candidate.active);
   if (!slot) return false;
   const styles = ["burst", "starburst", "ring", "cascade", "golden", "multicolor", "ground", "distant"];
@@ -1173,18 +1193,21 @@ function spawnFirework(colorValue, large = false) {
   const particleCount = fireworkAttributes.particlesPerFirework - 8;
   slot.active = true;
   slot.style = style;
-  slot.startedAt = getShowTime();
+  slot.startedAt = getShowTime() - (immediate ? launchDuration * 1000 : 0);
   slot.launchDuration = launchDuration;
   slot.origin = origin;
   slot.apex = apex;
   slot.explodeAt = null;
   slot.particles = [];
   slot.large = large;
+  slot.maxLife = sparkle ? 1.2 : 4.1;
   slot.baseIndex = fireworkSlots.indexOf(slot) * fireworkAttributes.particlesPerFirework;
   for (let i = 0; i < particleCount; i++) {
     const angle = Math.random() * Math.PI * 2;
     const elevation = Math.acos(2 * Math.random() - 1);
-    const speed = (large ? 42 : 30) + Math.random() * (large ? 55 : 42);
+    const speed = sparkle
+      ? 12 + Math.random() * 15
+      : (large ? 42 : 30) + Math.random() * (large ? 55 : 42);
     let vx = Math.sin(elevation) * Math.cos(angle) * speed;
     let vy = Math.cos(elevation) * speed;
     let vz = Math.sin(elevation) * Math.sin(angle) * speed;
@@ -1208,8 +1231,8 @@ function spawnFirework(colorValue, large = false) {
       vx,
       vy,
       vz,
-      life: 1.7 + Math.random() * 1.7,
-      size: (large ? 2.8 : 2.1) + Math.random() * (large ? 2.5 : 1.6),
+      life: sparkle ? 0.65 + Math.random() * 0.55 : 1.7 + Math.random() * 1.7,
+      size: sparkle ? 0.8 + Math.random() * 0.8 : (large ? 2.8 : 2.1) + Math.random() * (large ? 2.5 : 1.6),
       color: particleColor,
       gravity: style === "cascade" ? 25 : 17
     });
@@ -1253,7 +1276,7 @@ function updateFireworks(time) {
     }
     if (slot.explodeAt === null) slot.explodeAt = slot.startedAt + slot.launchDuration * 1000;
     const burstAge = Math.max(0, (time - slot.explodeAt) / 1000);
-    if (burstAge > 4.1) {
+    if (burstAge > slot.maxLife) {
       slot.active = false;
       for (let i = 0; i < particlesPerFirework; i++) opacity[base + i] = 0;
       return;
@@ -1418,7 +1441,9 @@ function createDroneField(count) {
   droneMaterial = new THREE.ShaderMaterial({
     uniforms: {
       uPixelRatio: { value: renderer.getPixelRatio() },
-      uAudioLevel: { value: 0 }
+      uAudioLevel: { value: 0 },
+      uAudioTint: { value: new THREE.Color(0x20e7ff) },
+      uAudioTintStrength: { value: 0 }
     },
     vertexShader: `
       attribute vec3 color;
@@ -1436,6 +1461,8 @@ function createDroneField(count) {
     `,
     fragmentShader: `
       uniform float uAudioLevel;
+      uniform vec3 uAudioTint;
+      uniform float uAudioTintStrength;
       varying vec3 vColor;
       varying float vLight;
       void main() {
@@ -1444,8 +1471,9 @@ function createDroneField(count) {
         float glow = 1.0 - smoothstep(0.25, 1.0, radius);
         float brightness = 0.88 + vLight * 0.16 + uAudioLevel * 0.2;
         float alpha = (core * 0.78 + glow * 0.32) * brightness;
+        vec3 syncedColor = mix(vColor, uAudioTint, uAudioTintStrength * 0.38);
         if (alpha < 0.02) discard;
-        gl_FragColor = vec4(vColor * brightness, alpha);
+        gl_FragColor = vec4(syncedColor * brightness, alpha);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -2103,6 +2131,18 @@ function updateCinematicCamera(time) {
   if (time >= state.nextCameraShotAt) setCameraShot(state.cameraShotIndex + 1, time);
 }
 
+function updateAudioCameraZoom() {
+  const energy = state.audioEnergy.low + state.audioEnergy.mid + state.audioEnergy.high;
+  const targetFov = state.cinematic && state.pausedAt === null
+    ? 54 - THREE.MathUtils.clamp((energy - 0.18) * 10, 0, 5)
+    : 54;
+  const nextFov = THREE.MathUtils.lerp(camera.fov, targetFov, 0.035);
+  if (Math.abs(nextFov - camera.fov) > 0.01) {
+    camera.fov = nextFov;
+    camera.updateProjectionMatrix();
+  }
+}
+
 function updateCameraReturn(now) {
   const transition = state.cameraReturn;
   if (!transition) return;
@@ -2190,7 +2230,8 @@ function updateCinematicShow(time) {
 
 async function playMusic(restart = false) {
   if (!audio.src) return;
-  if (typeof window.AudioContext !== "function") {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) {
     setStatus("Web Audio is unavailable; the show will continue without music");
     return;
   }
@@ -2198,9 +2239,10 @@ async function playMusic(restart = false) {
   state.musicStartPending = true;
   try {
     if (!audioContext) {
-      audioContext = new AudioContext();
+      audioContext = new AudioContextClass();
       audioAnalyser = audioContext.createAnalyser();
-      audioAnalyser.fftSize = 512;
+      audioAnalyser.fftSize = 2048;
+      audioAnalyser.smoothingTimeConstant = 0.68;
       audioSamples = new Uint8Array(audioAnalyser.frequencyBinCount);
       audioSource = audioContext.createMediaElementSource(audio);
       audioSource.connect(audioAnalyser);
@@ -2210,14 +2252,19 @@ async function playMusic(restart = false) {
     const resumeContext = audioContext.resume();
     const startPlayback = audio.play();
     await Promise.all([resumeContext, startPlayback]);
-    if (requestId !== state.audioRequestId || !state.cinematic || state.pausedAt !== null) return;
-    if (requestId !== state.audioRequestId || state.pausedAt !== null) {
+    if (requestId !== state.audioRequestId) return;
+    if (state.pausedAt !== null) {
       audio.pause();
+      ui.musicToggle.textContent = "Play";
       return;
     }
     state.musicWasPlaying = true;
+    ui.musicToggle.textContent = "Pause";
   } catch {
-    if (requestId === state.audioRequestId) state.musicWasPlaying = false;
+    if (requestId === state.audioRequestId) {
+      state.musicWasPlaying = false;
+      ui.musicToggle.textContent = "Play";
+    }
     setStatus("Music could not be played; the show will continue without audio");
   } finally {
     if (requestId === state.audioRequestId) state.musicStartPending = false;
@@ -2225,23 +2272,171 @@ async function playMusic(restart = false) {
 }
 
 function updateMusicLevel(now) {
-  if (!audioAnalyser || audio.paused || state.pausedAt !== null) {
+  if (!audioAnalyser || state.pausedAt !== null) {
     state.audioLevel *= 0.92;
+    state.audioEnergy.beatIntensity *= 0.82;
     return;
   }
-  if (now - lastAudioRead < 80) return;
+  if (audio.paused) {
+    state.audioLevel *= 0.92;
+    state.audioEnergy.low *= 0.92;
+    state.audioEnergy.mid *= 0.92;
+    state.audioEnergy.high *= 0.92;
+    state.audioEnergy.highPeak *= 0.92;
+    state.audioEnergy.beatIntensity *= 0.82;
+    return;
+  }
+  if (now - lastAudioRead < 50) return;
   lastAudioRead = now;
   audioAnalyser.getByteFrequencyData(audioSamples);
-  let total = 0;
-  const end = Math.min(18, audioSamples.length);
-  for (let i = 2; i < end; i++) total += audioSamples[i];
-  const level = end > 2 ? total / ((end - 2) * 255) : 0;
-  if (level > 0.12 && level > state.previousAudioLevel * 1.28 && now - state.lastAudioBeatAt > 280) {
+
+  const binWidth = audioContext.sampleRate / audioAnalyser.fftSize;
+  const bandEnergy = (fromHz, toHz) => {
+    const start = Math.max(0, Math.floor(fromHz / binWidth));
+    const end = Math.min(audioSamples.length, Math.ceil(toHz / binWidth));
+    let sum = 0;
+    for (let i = start; i < end; i++) sum += audioSamples[i];
+    return end > start ? sum / ((end - start) * 255) : 0;
+  };
+  const bandPeak = (fromHz, toHz) => {
+    const start = Math.max(0, Math.floor(fromHz / binWidth));
+    const end = Math.min(audioSamples.length, Math.ceil(toHz / binWidth));
+    let peak = 0;
+    for (let i = start; i < end; i++) peak = Math.max(peak, audioSamples[i]);
+    return peak / 255;
+  };
+  const low = bandEnergy(30, 160);
+  const mid = bandEnergy(160, 2500);
+  const high = bandEnergy(2500, Math.min(12000, audioContext.sampleRate / 2));
+  const highPeak = bandPeak(2500, Math.min(12000, audioContext.sampleRate / 2));
+  const overall = low * 0.5 + mid * 0.32 + high * 0.18;
+  state.audioEnergy.beatIntensity *= 0.72;
+  const lowRise = low - previousAudioBands.low;
+  const overallRise = overall - previousAudioBands.overall;
+  const energyThreshold = Math.max(0.09, audioEnergyBaseline * 1.2);
+  const bassBeat = low > 0.095 && low > Math.max(0.045, bassEnergyBaseline * 1.3) && lowRise > 0.012;
+  const beat = bassBeat ||
+    (overall > energyThreshold && overallRise > 0.018 && now - state.lastAudioBeatAt > 220);
+
+  if (beat && now - state.lastAudioBeatAt > 220) {
     state.audioBeatSerial++;
     state.lastAudioBeatAt = now;
+    const intensity = THREE.MathUtils.clamp(
+      Math.max((overall - audioEnergyBaseline) * 4.2, lowRise * 8, overall * 0.9),
+      0,
+      1
+    );
+    state.audioEnergy.beatIntensity = intensity;
+    recentBeatTimes.push(now);
+    if (recentBeatTimes.length > 9) recentBeatTimes.shift();
+    const intervals = recentBeatTimes.slice(1).map((beatTime, index) => beatTime - recentBeatTimes[index])
+      .filter(interval => interval >= 300 && interval <= 1500)
+      .sort((a, b) => a - b);
+    if (intervals.length) {
+      const median = intervals[Math.floor(intervals.length / 2)];
+      state.audioEnergy.bpm = Math.round(60000 / median);
+    }
+    if (intensity >= 0.34) {
+      state.lastStrongBeatAt = now;
+      state.audioPaletteIndex = (state.audioPaletteIndex + 1) % AUDIO_PALETTE.length;
+      const beatColor = new THREE.Color(AUDIO_PALETTE[state.audioPaletteIndex]);
+      droneMaterial.uniforms.uAudioTint.value.copy(beatColor);
+      state.audioTintStrength = 0.62;
+      concertSearchlights.forEach(light => {
+        light.color.copy(beatColor);
+        light.spotlight.color.copy(beatColor);
+        light.beam.material.color.copy(beatColor);
+      });
+    }
   }
-  state.previousAudioLevel = level;
-  state.audioLevel += (level - state.audioLevel) * 0.24;
+
+  if (highPeak > 0.24 && high > 0.003 && now - state.lastSparkleAt > 1800) {
+    state.lastSparkleAt = now;
+    spawnFirework(AUDIO_PALETTE[state.audioPaletteIndex], false, true, true);
+  }
+
+  const dropThreshold = Math.max(0.14, bassEnergyBaseline * 2.15);
+  if (low > dropThreshold && lowRise > 0.045 && overall > 0.12 && now - state.lastBassDropAt > 2200) {
+    state.lastBassDropAt = now;
+    state.bassDropSerial++;
+    triggerBassDrop(now);
+  }
+  if (beat && state.audioEnergy.beatIntensity >= 0.68 &&
+      now - state.lastBeatFireworkAt > 1500 && now - state.lastBassDropAt > 1800) {
+    state.lastBeatFireworkAt = now;
+    spawnFirework(AUDIO_PALETTE[state.audioPaletteIndex], false);
+  }
+
+  audioEnergyBaseline += (overall - audioEnergyBaseline) * 0.035;
+  bassEnergyBaseline += (low - bassEnergyBaseline) * 0.025;
+  previousAudioBands = { low, mid, high, overall };
+  state.audioEnergy.low = low;
+  state.audioEnergy.mid = mid;
+  state.audioEnergy.high = high;
+  state.audioEnergy.highPeak = highPeak;
+  state.audioLevel += (Math.min(1, overall * 1.8) - state.audioLevel) * 0.24;
+  if (now - state.lastStrongBeatAt < 120) {
+    state.audioLevel = Math.min(1, state.audioLevel + state.audioEnergy.beatIntensity * 0.35);
+  }
+}
+
+function triggerBassDrop(now) {
+  const show = state.cinematic;
+  const color = AUDIO_PALETTE[state.audioPaletteIndex];
+  state.searchlightPulseAt = getShowTime(now);
+  droneMaterial.uniforms.uAudioTint.value.setHex(color);
+  state.audioTintStrength = 0.95;
+  concertSearchlights.forEach((light, index) => {
+    const syncedColor = new THREE.Color(AUDIO_PALETTE[(state.audioPaletteIndex + index) % AUDIO_PALETTE.length]);
+    light.color.copy(syncedColor);
+    light.spotlight.color.copy(syncedColor);
+    light.beam.material.color.copy(syncedColor);
+  });
+  spawnFirework(color, true, true);
+  spawnFirework(AUDIO_PALETTE[(state.audioPaletteIndex + 3) % AUDIO_PALETTE.length], false, true);
+
+  if (!show || !state.activeCount) return;
+  const formation = show.formation;
+  const mode = ["neon", "cyan-purple", "blue-pink", "gold", "rainbow"][state.audioPaletteIndex % 5];
+  const currentColors = new Float32Array(droneGeometry.attributes.color.array);
+  state.transition = null;
+  transitionTo(
+    createScatterPositions(formation),
+    currentColors,
+    "choreography",
+    620,
+    formation.activeCount,
+    () => transitionTo(
+      formation.positions,
+      makeFormationColors(formation, mode),
+      "assembly",
+      1120,
+      formation.activeCount,
+      () => setStatus(`Bass drop · ${formation.name}`),
+      "explosion"
+    ),
+    "explosion"
+  );
+
+  const center = getFormationCenter(formation);
+  state.cameraTransition = {
+    fromPosition: camera.position.clone(),
+    toPosition: center.clone().add(new THREE.Vector3(0, 158, 340)),
+    fromTarget: controls.target.clone(),
+    toTarget: center,
+    startedAt: getShowTime(now),
+    duration: 1350
+  };
+  state.nextCameraShotAt = getShowTime(now) + 1850;
+}
+
+function pauseMusic() {
+  state.audioRequestId++;
+  state.musicStartPending = false;
+  state.musicWasPlaying = false;
+  audio.pause();
+  if (audioContext?.state === "running") void audioContext.suspend();
+  ui.musicToggle.textContent = "Play";
 }
 
 async function startCinematicShow() {
@@ -2272,6 +2467,7 @@ async function startCinematicShow() {
   };
   state.showRunning = true;
   state.landed = false;
+  ui.stopShow.disabled = false;
   state.cameraShotIndex = -1;
   controls.enabled = false;
   ui.viewport.classList.add("cinematic-show-active");
@@ -2308,6 +2504,7 @@ function pauseCinematicShow() {
   state.musicStartPending = false;
   audio.pause();
   if (audioContext?.state === "running") void audioContext.suspend();
+  ui.musicToggle.textContent = "Play";
   ui.resumeShow.textContent = "Resume";
   setStatus(`Show paused · ${state.cinematic.formation.name}`);
 }
@@ -2332,6 +2529,7 @@ function stopCinematicShow() {
   state.cinematic = null;
   state.transition = null;
   state.showRunning = false;
+  ui.stopShow.disabled = true;
   state.pausedAt = null;
   state.pausedDuration = 0;
   state.cameraTransition = null;
@@ -2351,6 +2549,7 @@ function stopCinematicShow() {
   ui.viewport.classList.remove("cinematic-show-active");
   ui.resumeShow.textContent = "Show / Resume";
   audio.pause();
+  ui.musicToggle.textContent = "Play";
   if (audio.currentTime > 0) audio.currentTime = 0;
   if (audioContext?.state === "running") void audioContext.suspend();
   state.landed = false;
@@ -2695,17 +2894,22 @@ ui.generateImage.addEventListener("click", () => {
 ui.pose.addEventListener("click", preparePose);
 ui.showPose.addEventListener("click", showPose);
 ui.startShow.addEventListener("click", () => void startCinematicShow());
+ui.stopShow.addEventListener("click", stopCinematicShow);
 ui.takeoff.addEventListener("click", () => launch(false));
 ui.landing.addEventListener("click", landDrones);
 ui.resumeShow.addEventListener("click", resumeCinematicShow);
 ui.pauseShow.addEventListener("click", pauseCinematicShow);
+ui.stopCinematic.addEventListener("click", stopCinematicShow);
 ui.exitShow.addEventListener("click", () => {
-  stopCinematicShow();
   void exitFullscreen();
 });
 ui.introSkip.addEventListener("click", () => completeIntro(true));
 ui.musicVolume.addEventListener("input", () => {
   audio.volume = Number(ui.musicVolume.value);
+});
+ui.musicToggle.addEventListener("click", () => {
+  if (audio.paused) void playMusic(false);
+  else pauseMusic();
 });
 ui.musicFile.addEventListener("change", () => {
   const file = ui.musicFile.files?.[0];
@@ -2718,13 +2922,29 @@ ui.musicFile.addEventListener("change", () => {
     return;
   }
   if (state.musicObjectUrl) URL.revokeObjectURL(state.musicObjectUrl);
+  state.audioRequestId++;
+  state.musicWasPlaying = false;
   state.musicObjectUrl = URL.createObjectURL(file);
+  previousAudioBands = { low: 0, mid: 0, high: 0, overall: 0 };
+  audioEnergyBaseline = 0.035;
+  bassEnergyBaseline = 0.025;
+  recentBeatTimes = [];
+  state.audioEnergy.bpm = 0;
+  lastAudioRead = 0;
   audio.pause();
+  if (audioContext?.state === "running") void audioContext.suspend();
   audio.src = state.musicObjectUrl;
   audio.load();
+  ui.musicToggle.disabled = false;
+  ui.musicToggle.textContent = "Play";
   ui.musicName.textContent = file.name;
   ui.musicName.title = file.name;
   setStatus("Music ready · it will play when the show starts");
+});
+audio.addEventListener("ended", () => {
+  state.musicWasPlaying = false;
+  ui.musicToggle.textContent = "Play";
+  if (state.cinematic) setStatus(`Music ended · show continues · ${state.cinematic.formation.name}`);
 });
 
 function updateTransition(now) {
@@ -2783,7 +3003,8 @@ function updateDroneRenderPositions(elapsedMilliseconds) {
     positions[offset] = droneBasePositions[offset] + groupDriftX +
       Math.sin(time * frequency * 0.68 + phase * 1.21) * horizontalAmplitude;
     positions[offset + 1] = droneBasePositions[offset + 1] + groupBob +
-      Math.sin(time * frequency + phase) * amplitude;
+      Math.sin(time * frequency + phase) * amplitude +
+      Math.sin(time * 2.7 + droneBasePositions[offset] * 0.018) * state.audioEnergy.low * 8;
     positions[offset + 2] = droneBasePositions[offset + 2] + groupDriftZ +
       Math.cos(time * frequency * 0.73 + phase * 0.87) * horizontalAmplitude;
   }
@@ -2839,11 +3060,14 @@ function animate(now) {
     updateDroneRenderPositions(showTime);
     updateCinematicCamera(showTime);
     updateCameraReturn(now);
+    updateAudioCameraZoom();
     updateCinematicShow(showTime);
     updateMusicLevel(now);
+    state.audioTintStrength *= 0.94;
     updateCityEnvironment(showTime);
   }
   droneMaterial.uniforms.uAudioLevel.value = state.audioLevel;
+  droneMaterial.uniforms.uAudioTintStrength.value = state.audioTintStrength;
   renderer.render(scene, camera);
 }
 requestAnimationFrame(animate);
@@ -2904,7 +3128,6 @@ document.addEventListener("fullscreenchange", () => {
   if (document.fullscreenElement !== ui.viewport) {
     ui.viewport.classList.remove("fullscreen-controls-visible");
     window.clearTimeout(fullscreenExitTimer);
-    if (state.cinematic) stopCinematicShow();
   } else {
     showFullscreenExit();
   }
@@ -2956,6 +3179,16 @@ window.skypixelStats = () => ({
   musicPlaying: !audio.paused,
   musicTime: audio.currentTime,
   audioLevel: Number(state.audioLevel.toFixed(3)),
+  audioBands: {
+    low: Number(state.audioEnergy.low.toFixed(3)),
+    mid: Number(state.audioEnergy.mid.toFixed(3)),
+    high: Number(state.audioEnergy.high.toFixed(3)),
+    highPeak: Number(state.audioEnergy.highPeak.toFixed(3)),
+    beatIntensity: Number(state.audioEnergy.beatIntensity.toFixed(3)),
+    bpm: state.audioEnergy.bpm,
+    beatSerial: state.audioBeatSerial,
+    bassDropSerial: state.bassDropSerial
+  },
   fullscreen: document.fullscreenElement === ui.viewport,
   city: {
     vehicles: trafficRoutes.vehicles?.length || 0,
